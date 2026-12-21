@@ -37,6 +37,7 @@ await createApp({
   // mid-call prompt. Declared here rather than left to MCP_SESSION_MODE, which
   // still wins in a deployment that sets it.
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [
     searchOpinionsTool,
     getOpinionTool,
