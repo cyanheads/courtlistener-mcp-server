@@ -1,6 +1,6 @@
 # courtlistener-mcp-server - Directory Structure
 
-Generated on: 2026-11-20 22:43:14
+Generated on: 2026-12-21 16:42:17
 
 ```text
 courtlistener-mcp-server/
@@ -177,6 +177,7 @@ courtlistener-mcp-server/
 │   │           └── search-oral-arguments.tool.ts
 │   ├── services/
 │   │   └── courtlistener/
+│   │       ├── attorney-cursor.ts
 │   │       ├── citing-offset.ts
 │   │       ├── codes.ts
 │   │       ├── court-names-data.ts
@@ -264,6 +265,7 @@ courtlistener-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

@@ -4,7 +4,7 @@ description: Resolve identifiers and assess completeness when using courtlistene
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -43,7 +43,7 @@ Resolve a known citation with courtlistener_lookup_citation, or find candidates 
 
 For federal litigation research, find the case with courtlistener_search_dockets. Search results sample filings and count indexed names. Open the docket for its entries. For recent filings on a large docket, start on page one with entries_order set to newest_first. Narrow the date range if entries extend past page 100. Select document IDs from that entries page and keep the same filters and order until text retrieval finishes. Retain the document's source links with cited passages.
 
-For docket-scoped representation, use courtlistener_get_parties. When the attorney roster is capped, keep the same parties page and pass attorney_resolution.next_cursor as attorney_cursor. Merge resolved details by attorney ID before advancing the parties cursor.
+For docket-scoped representation, use courtlistener_get_parties. When the attorney roster is capped, keep the same parties page and pass attorney_resolution.next_cursor as attorney_cursor. Merge resolved details by attorney ID before advancing the parties cursor. Keep earlier matches when a later window reports not_fetched. If incomplete_history is true, restart without attorney_cursor before treating an unresolved ID as absent.
 
 For judicial-background or disclosure research, resolve the person with courtlistener_search_judges, inspect courtlistener_get_judge, then use courtlistener_search_financial_disclosures and courtlistener_get_financial_disclosure for the relevant filings and categories. Follow remaining search pages when seeking a particular year. Keep missing, unextracted, and incomplete records distinct from evidence of no reported interest.
 
