@@ -25,6 +25,7 @@ export const searchOpinionsTool = tool('courtlistener_search_opinions', {
   description:
     'Full-text search across 9M+ written US court opinions with field-level filtering. Returns opinion cluster summaries with case metadata, citations, text previews, and individual opinion variants. Supports CourtListener field syntax (caseName:"roe v wade", court_id:scotus, judge:"Alito") and boolean operators (AND, OR, NOT). Use courtlistener_lookup_courts to find court IDs. CourtListener publishes free-tier limits of 5 req/min, 50/hr, 125/day; actual limits vary by token tier.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: false },
+  inputAliases: { query: 'q' },
 
   input: z.object({
     q: z

@@ -9,6 +9,7 @@ import {
   createMockContext,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
+import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core/tools';
 import { logger } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getCitationsTool } from '@/mcp-server/tools/definitions/get-citations.tool.js';
@@ -52,6 +53,64 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+describe.each(searches)('$name keyword aliases', (definition: AnyToolDefinition) => {
+  it('passes the trimmed query, court and cursor through the canonical search path', async () => {
+    fetchStub.mockImplementation(async () => Response.json({ count: 20, next: null, results: [] }));
+    const filters = { court: 'CA9', cursor: 'past-end' };
+    const canonical = await runToolContract(definition, { q: 'Loper Bright', ...filters });
+    const alias = await runToolContract(definition, { query: '  Loper Bright  ', ...filters });
+
+    expect(alias.isError).not.toBe(true);
+    expect(alias.structuredContent).toMatchObject({
+      results: [],
+      next_cursor: null,
+      totalCount: 20,
+    });
+    expect(alias.structuredContent).toEqual(canonical.structuredContent);
+    expect(alias.content).toEqual(canonical.content);
+    expect(fetchStub).toHaveBeenCalledTimes(2);
+    const [first, second] = fetchStub.mock.calls.map(([url]) => String(url));
+    expect(second).toBe(first);
+    expect(Object.fromEntries(new URL(second!).searchParams)).toMatchObject({
+      q: 'Loper Bright',
+      court: 'ca9',
+      cursor: 'past-end',
+    });
+  });
+
+  it('rejects a blank alias before spending a request', async () => {
+    const result = await runToolContract(definition, { query: '   ' });
+    expect(result.structuredContent).toMatchObject({ error: { data: { reason: 'empty_query' } } });
+    expect(JSON.stringify(result.content)).toContain('empty_query');
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+
+  it('rejects competing spellings with an actionable hint', async () => {
+    const result = await runToolContract(definition, { q: 'one', query: 'two' });
+    const hint = 'query is an alias of q';
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { recovery: { hint: expect.stringContaining(hint) } },
+      },
+    });
+    expect(JSON.stringify(result.content)).toContain(hint);
+    expect(fetchStub).not.toHaveBeenCalled();
+  });
+});
+
+it('rejects unrelated keys even when the keyword alias is valid', async () => {
+  const result = await runToolContract<AnyToolDefinition>(searchOpinionsTool, {
+    query: '*',
+    keywords: 'case',
+  });
+  expect(result.structuredContent).toMatchObject({
+    error: { code: JsonRpcErrorCode.InvalidParams, message: expect.stringContaining('keywords') },
+  });
+  expect(JSON.stringify(result.content)).toContain('keywords');
+  expect(fetchStub).not.toHaveBeenCalled();
 });
 
 describe.each(searches)('$name characterization', (definition) => {

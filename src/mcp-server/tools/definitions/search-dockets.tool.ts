@@ -23,6 +23,7 @@ export const searchDocketsTool = tool('courtlistener_search_dockets', {
   description:
     'Search RECAP federal court dockets by case name, docket number, party, attorney, court, or filing date. Returns docket metadata, indexed roster counts, and up to three sample filings per docket. Select roster names with include or use courtlistener_get_parties for docket-scoped detail. RECAP coverage varies by court and date.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: false },
+  inputAliases: { query: 'q' },
 
   input: z.object({
     q: z

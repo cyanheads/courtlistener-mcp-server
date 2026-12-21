@@ -33,6 +33,7 @@ export const searchJudgesTool = tool('courtlistener_search_judges', {
   description:
     'Search judge/person records by name, appointing president, court, or political affiliation. Returns biographical data, current position, and appointment summary. Use courtlistener_get_judge for full appointment history and education records.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: false },
+  inputAliases: { query: 'q' },
 
   input: z.object({
     q: z

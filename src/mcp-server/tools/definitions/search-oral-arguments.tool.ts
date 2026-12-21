@@ -21,6 +21,7 @@ export const searchOralArgumentsTool = tool('courtlistener_search_oral_arguments
   description:
     "Search appellate oral argument audio recordings — the largest public collection of oral argument audio. Returns recording metadata with two direct MP3 links per result (download_url at the originating court, local_path for CourtListener's durable copy), panel judge IDs, and transcript snippets where available. Panel judge IDs can be passed to courtlistener_get_judge for biographical context.",
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: false },
+  inputAliases: { query: 'q' },
 
   input: z.object({
     q: z
