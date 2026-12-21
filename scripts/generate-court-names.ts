@@ -32,7 +32,7 @@ import { resolve } from 'node:path';
 import process from 'node:process';
 
 const COURTS_URL = 'https://www.courtlistener.com/api/rest/v4/courts/';
-const OUT_PATH = resolve(import.meta.dir, '../src/services/courtlistener/court-names-data.ts');
+const OUT_PATH = resolve(import.meta.dirname, '../src/services/courtlistener/court-names-data.ts');
 const DEFAULT_DELAY_MS = 400;
 const MAX_ATTEMPTS = 4;
 
@@ -191,7 +191,7 @@ async function main(): Promise<void> {
   writeFileSync(OUT_PATH, source, 'utf8');
   // Emitted source is close to Biome's output but not guaranteed identical (long names
   // wrap). Normalize it so a regenerated file is byte-stable and devcheck stays quiet.
-  execFileSync(resolve(import.meta.dir, '../node_modules/.bin/biome'), [
+  execFileSync(resolve(import.meta.dirname, '../node_modules/.bin/biome'), [
     'format',
     '--write',
     OUT_PATH,

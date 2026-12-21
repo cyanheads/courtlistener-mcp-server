@@ -9,6 +9,9 @@
 /tests/
 /changelog/
 /coverage/
+/.vitest/
+/node_modules/.vitest-cache/
+/.tsbuildinfo*
 /.cache/
 /.github/
 /.vscode/

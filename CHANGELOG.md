@@ -48,7 +48,7 @@ courtlistener_get_judge and courtlistener_get_opinion decode coded fields (posit
 
 ## [0.5.2](changelog/0.5.x/0.5.2.md) — 2026-07-29
 
-courtlistener_get_citations \"cited_by\" now resolves the cluster's opinion IDs before querying the cites index (it previously matched nothing when the cluster and opinion IDs diverge), getOpinionCluster walks sub-opinion pagination to completion, and \"citing\" empty pages under filters are distinguished from an exhausted network.
+courtlistener_get_citations "cited_by" now resolves the cluster's opinion IDs before querying the cites index (it previously matched nothing when the cluster and opinion IDs diverge), getOpinionCluster walks sub-opinion pagination to completion, and "citing" empty pages under filters are distinguished from an exhausted network.
 
 ## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-07-29
 
