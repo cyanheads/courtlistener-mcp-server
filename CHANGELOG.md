@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.10.2](changelog/0.10.x/0.10.2.md) — 2026-12-21
+
+Attorney lookups retain progress across roster pages, and all four keyword searches accept query as an alias for q.
+
 ## [0.10.1](changelog/0.10.x/0.10.1.md) — 2026-11-20
 
 Resume docket and attorney lookups and read opinions with their original paragraph structure.
