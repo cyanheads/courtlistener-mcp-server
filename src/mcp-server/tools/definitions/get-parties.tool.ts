@@ -59,12 +59,12 @@ export const getPartiesTool = tool('courtlistener_get_parties', {
         status: z
           .enum(['resolved', 'exhausted', 'capped'])
           .describe(
-            'Resolved all needed IDs in this window, reached the end of the roster with misses in this window, or stopped with more roster pages available.',
+            'Resolved all needed IDs across observed windows, exhausted the roster with outstanding IDs, or stopped with outstanding IDs and more pages available.',
           ),
         unresolved_ids: z
           .array(z.number())
           .describe(
-            'Attorney IDs unresolved in this roster window. Merge resolved detail from earlier windows.',
+            'Attorney IDs still outstanding across observed windows. Merge resolved details by attorney_id.',
           ),
         next_cursor: z
           .string()
@@ -74,7 +74,13 @@ export const getPartiesTool = tool('courtlistener_get_parties', {
           .literal(true)
           .optional()
           .describe(
-            'This roster window started from attorney_cursor. Unresolved IDs may have been found in an earlier window.',
+            'This roster window started from attorney_cursor. Earlier matches appear as not_fetched.',
+          ),
+        incomplete_history: z
+          .literal(true)
+          .optional()
+          .describe(
+            'The walk started with a legacy cursor. Unresolved IDs may have appeared before it.',
           ),
       })
       .optional()
@@ -116,7 +122,7 @@ export const getPartiesTool = tool('courtlistener_get_parties', {
                       .enum(['resolved', 'not_found', 'not_fetched'])
                       .optional()
                       .describe(
-                        'Whether detail was resolved, absent from a complete roster walk, or unknown after a partial roster window.',
+                        'Resolved in this window, absent from a complete roster walk (not_found), or not retrieved in this window (not_fetched, including earlier matches).',
                       ),
                     name: z
                       .string()
@@ -167,6 +173,22 @@ export const getPartiesTool = tool('courtlistener_get_parties', {
   },
 
   errors: [
+    {
+      reason: 'invalid_roster_page',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'CourtListener returned an unusable next roster link while IDs remain unresolved.',
+      recovery: 'Retry this parties page with the same inputs.',
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'invalid_attorney_cursor',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The server-issued roster token is malformed, stale, or belongs to another docket or parties page.',
+      recovery: 'Omit attorney_cursor to restart the roster on this page.',
+      retryable: false,
+      thrownBy: 'service',
+    },
     {
       reason: 'not_found',
       code: JsonRpcErrorCode.NotFound,
@@ -231,7 +253,12 @@ export const getPartiesTool = tool('courtlistener_get_parties', {
       );
       if (resolution.continued) {
         lines.push(
-          'Attorney roster continued. Merge resolved details by attorney_id with earlier windows.',
+          'Attorney roster continued. Earlier matches appear as not_fetched. Merge resolved details by attorney_id with earlier windows.',
+        );
+      }
+      if (resolution.incomplete_history) {
+        lines.push(
+          'Incomplete history. Unresolved IDs may have appeared before the legacy cursor. Omit attorney_cursor to restart the roster on this page.',
         );
       }
       if (resolution.status === 'capped' && resolution.next_cursor) {

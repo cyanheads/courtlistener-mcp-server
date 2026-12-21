@@ -2560,7 +2560,7 @@ describe('getParties attorney scoping, detail, and role decoding (#45 #54 #59)',
       ids: Array.from({ length: 600 }, (_, i) => 300_000 + i),
       details: Array.from({ length: 600 }, (_, i) => ({ id: 300_000 + i, name: `Counsel ${i}` })),
       unresolved: Array.from({ length: 100 }, (_, i) => 300_500 + i),
-      cursor: '500',
+      cursor: expect.any(String),
     },
   ])(
     'preserves $status attorney resolution through both final surfaces',
@@ -2579,7 +2579,7 @@ describe('getParties attorney scoping, detail, and role decoding (#45 #54 #59)',
         .map((block) => (block.type === 'text' ? block.text : ''))
         .join('\n');
       expect(text.split('\n')).toContain(
-        `**Attorney resolution:** ${status}; unresolved IDs: ${unresolved.join(', ') || 'none'}; roster cursor: ${cursor ?? 'none'}.`,
+        `**Attorney resolution:** ${status}; unresolved IDs: ${unresolved.join(', ') || 'none'}; roster cursor: ${getPartiesTool.output.parse(result.structuredContent).attorney_resolution?.next_cursor ?? 'none'}.`,
       );
       if (status === 'resolved') expect(urls).toEqual([]);
       if (status === 'exhausted') {
@@ -2697,13 +2697,27 @@ describe('getParties attorney scoping, detail, and role decoding (#45 #54 #59)',
     expect(result.attorney_resolution).toEqual({
       status: 'capped',
       unresolved_ids: Array.from({ length: 100 }, (_, i) => 300_500 + i),
-      next_cursor: '500',
+      next_cursor: expect.any(String),
     });
 
     // The walk stops at the bound, so the tail keeps empty names — but it is announced.
     expect(attorneyUrls).toHaveLength(5);
     expect(resolved.filter((a) => a.name === '')).toHaveLength(100);
     expect(resolved.filter((a) => a.resolution === 'not_fetched')).toHaveLength(100);
+    const last = await svc.getParties(
+      DOCKET,
+      undefined,
+      10,
+      ctx,
+      result.attorney_resolution.next_cursor!,
+    );
+    expect(new URL(attorneyUrls[5]!).searchParams.get('cursor')).toBe('500');
+    expect(last.attorney_resolution).toEqual({
+      status: 'resolved',
+      unresolved_ids: [],
+      next_cursor: null,
+      continued: true,
+    });
     expect((ctx.log as MockContextLogger).calls).toContainEqual(
       expect.objectContaining({
         level: 'warning',

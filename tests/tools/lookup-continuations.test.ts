@@ -135,7 +135,13 @@ it('spends at most twenty distinct docket lookups when the requested budget is h
   expect(JSON.stringify(result.content)).toContain('over_budget');
 });
 
-function stubRoster() {
+function rosterResolution(output: unknown) {
+  const { attorney_resolution } = getPartiesTool.output.parse(output);
+  expect.assert(attorney_resolution);
+  return attorney_resolution;
+}
+
+function stubRoster(ids = [1, 6], count = 6, partyId = 1) {
   const urls: URL[] = [];
   vi.stubGlobal('fetch', async (url: string) => {
     const request = new URL(url);
@@ -146,32 +152,173 @@ function stubRoster() {
         next: null,
         results: [
           {
-            id: 1,
+            id: partyId,
             name: 'Party',
             party_types: [],
-            attorneys: [1, 6].map((id) => ({ attorney_id: id, docket_id: 25 })),
+            attorneys: ids.map((id) => ({ attorney_id: id, docket_id: 25 })),
           },
         ],
       });
     }
-    const id = Number(request.searchParams.get('cursor') ?? '1');
+    const cursor = request.searchParams.get('cursor');
+    const id = cursor === 'cD0xMDA=' ? 6 : Number(cursor ?? '1');
     return Response.json({
-      count: 6,
-      next: id < 6 ? `https://www.courtlistener.com/api/rest/v4/attorneys/?cursor=${id + 1}` : null,
+      count,
+      next:
+        id < count ? `https://www.courtlistener.com/api/rest/v4/attorneys/?cursor=${id + 1}` : null,
       results: [{ id, name: `Counsel ${id}`, contact_raw: `Contact ${id}` }],
     });
   });
   return urls;
 }
 
+it('passes a padded legacy cursor unchanged and stops when all references match', async () => {
+  const urls = stubRoster([6], 15);
+  const result = await runToolContract(getPartiesTool, {
+    docket_id: 25,
+    attorney_cursor: 'cD0xMDA=',
+  });
+  expect(urls.map((url) => url.searchParams.get('cursor'))).toEqual([null, 'cD0xMDA=']);
+  expect(result.structuredContent).toMatchObject({
+    attorney_resolution: { status: 'resolved', incomplete_history: true, next_cursor: null },
+  });
+  expect(JSON.stringify(result.content)).not.toContain('Pass attorney_cursor');
+});
+
+it('keeps raw cursor history inconclusive even after several roster pages', async () => {
+  const urls = stubRoster([3, 7, 16], 15);
+  const result = await runToolContract(getPartiesTool, { docket_id: 25, attorney_cursor: '12' });
+  expect(urls.map((url) => url.searchParams.get('cursor'))).toEqual([null, '12', '13', '14', '15']);
+  expect(result.structuredContent).toMatchObject({
+    attorney_resolution: { status: 'exhausted', unresolved_ids: [3, 7, 16], next_cursor: null },
+  });
+  expect(JSON.stringify(result.content)).not.toContain('not_found');
+});
+
+it('stops at page seven once both references have been found', async () => {
+  const urls = stubRoster([3, 7], 15);
+  const input = { docket_id: 25, cursor: 'parties' };
+  const first = await runToolContract(getPartiesTool, input);
+  const token = rosterResolution(first.structuredContent).next_cursor;
+  expect.assert(token);
+  expect(first.structuredContent).toMatchObject({ attorney_resolution: { unresolved_ids: [7] } });
+  expect(JSON.stringify(first.content)).toContain(`attorney_cursor=${token}`);
+  const last = await runToolContract(getPartiesTool, { ...input, attorney_cursor: token });
+  expect(urls.map((url) => url.searchParams.get('cursor'))).toEqual([
+    'parties',
+    null,
+    '2',
+    '3',
+    '4',
+    '5',
+    'parties',
+    '6',
+    '7',
+  ]);
+  expect(last.structuredContent).toMatchObject({
+    attorney_resolution: {
+      status: 'resolved',
+      unresolved_ids: [],
+      next_cursor: null,
+      continued: true,
+    },
+    parties: [
+      {
+        attorneys: [
+          { resolution: 'not_fetched' },
+          { resolution: 'resolved', name: 'Counsel 7', contact_raw: 'Contact 7' },
+        ],
+      },
+    ],
+  });
+  const text = JSON.stringify(last.content);
+  expect(text).toContain('resolved; unresolved IDs: none; roster cursor: none');
+  expect(text).not.toContain('Pass attorney_cursor');
+});
+
 it('caps the first attorney roster window at five pages', async () => {
   const urls = stubRoster();
   const result = await runToolContract(getPartiesTool, { docket_id: 25, cursor: 'party-window' });
   expect(urls).toHaveLength(6);
   expect(result.structuredContent).toMatchObject({
-    attorney_resolution: { status: 'capped', unresolved_ids: [6], next_cursor: '6' },
+    attorney_resolution: { status: 'capped', unresolved_ids: [6], next_cursor: expect.any(String) },
+  });
+  const token = rosterResolution(result.structuredContent).next_cursor;
+  expect.assert(token);
+  const last = await runToolContract(getPartiesTool, {
+    docket_id: 25,
+    cursor: 'party-window',
+    attorney_cursor: token,
+  });
+  expect(urls.slice(6).map((url) => url.searchParams.get('cursor'))).toEqual(['party-window', '6']);
+  expect(last.structuredContent).toMatchObject({
+    attorney_resolution: { status: 'resolved', next_cursor: null },
   });
 });
+
+it.each([true, false])(
+  'distinguishes misses after three windows with legacy start %s',
+  async (legacy) => {
+    const urls = stubRoster([3, 7, 16], 15);
+    let token: string | null | undefined = legacy ? '2' : undefined;
+    for (const outstanding of [[7, 16], [16], [16]]) {
+      const result = await runToolContract(getPartiesTool, {
+        docket_id: 25,
+        attorney_cursor: token ?? undefined,
+      });
+      const resolution = rosterResolution(result.structuredContent);
+      expect(resolution.unresolved_ids).toEqual(outstanding);
+      expect(resolution.incomplete_history).toBe(legacy ? true : undefined);
+      const text = JSON.stringify(result.content);
+      expect(text.includes('Incomplete history')).toBe(legacy);
+      token = resolution.next_cursor;
+      if (!token) {
+        expect(resolution.status).toBe('exhausted');
+        expect(result.structuredContent).toMatchObject({
+          parties: [
+            {
+              attorneys: [
+                { resolution: 'not_fetched' },
+                { resolution: 'not_fetched' },
+                { resolution: legacy ? 'not_fetched' : 'not_found' },
+              ],
+            },
+          ],
+        });
+        expect(text.includes('not_found')).toBe(!legacy);
+      }
+    }
+    expect(token).toBeNull();
+    expect(urls).toHaveLength(legacy ? 17 : 18);
+  },
+);
+
+it.each(['docket', 'cursor', 'party', 'attorney', 'tampered', 'malformed'])(
+  'rejects stale or invalid roster tokens (%s)',
+  async (change) => {
+    stubRoster();
+    const first = await runToolContract(getPartiesTool, { docket_id: 25 });
+    const token = rosterResolution(first.structuredContent).next_cursor;
+    expect.assert(token);
+    const urls = stubRoster(
+      change === 'attorney' ? [1, 6, 7] : [1, 6],
+      6,
+      change === 'party' ? 2 : 1,
+    );
+    const result = await runToolContract(getPartiesTool, {
+      docket_id: change === 'docket' ? 26 : 25,
+      cursor: change === 'cursor' ? 'different' : undefined,
+      attorney_cursor:
+        change === 'tampered' ? `${token}x` : change === 'malformed' ? 'ar1.invalid' : token,
+    });
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_attorney_cursor' } },
+    });
+    for (const surface of [result.structuredContent, result.content])
+      expect(JSON.stringify(surface)).toContain('Omit attorney_cursor');
+    expect(urls.filter((url) => url.pathname.endsWith('/attorneys/'))).toHaveLength(0);
+  },
+);
 
 it('resumes the roster independently of the parties cursor', async () => {
   const urls = stubRoster();

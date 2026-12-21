@@ -22,6 +22,7 @@ import {
   withExtra,
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
+import { createAttorneyCursor } from './attorney-cursor.js';
 import { citingOffset } from './citing-offset.js';
 import { expandCode } from './codes.js';
 import { normalizeCourtFilter, resolveCourtName } from './court-names.js';
@@ -1279,7 +1280,7 @@ export class CourtListenerService {
    * Attorney names and contact details require the second call — the /parties/ response
    * embeds only attorney_id, role code, and docket_id inline. Call 2 repeats (up to
    * `ATTORNEY_PAGE_LIMIT` times) only while IDs from call 1 remain unresolved. A roster
-   * cursor starts a separate resolution window, so a miss in that window is inconclusive.
+   * cursor carries the outstanding IDs, but only this window's details are returned.
    *
    * `cursor` is an opaque continuation token, never a page number: `PartyViewSet.ordering`
    * is `-id`, which sits in its `cursor_ordering_fields`, so v4 routes the endpoint to
@@ -1300,6 +1301,7 @@ export class CourtListenerService {
       unresolved_ids: number[];
       next_cursor: string | null;
       continued?: true;
+      incomplete_history?: true;
     };
   }> {
     // Raw /parties/ shape from the upstream API
@@ -1332,18 +1334,16 @@ export class CourtListenerService {
       attorneys: raw.attorneys.filter((rel) => rel.docket_id === docketId),
     }));
 
-    // Unique attorney IDs on this page — the set whose names and contact blocks need resolving.
-    const allAttorneyIds = [
-      ...new Set(scopedResults.flatMap((p) => p.attorneys.map((a) => a.attorney_id))),
-    ];
+    const roster = createAttorneyCursor(this.token, docketId, cursor, scopedResults);
+    const progress = roster.resume(rosterCursor);
+    const { unresolved, fromStart } = progress;
 
     // Map attorney_id → detail; empty when there are no attorneys on this page.
     // `/attorneys/` has no multi-ID filter — `id` is an exact lookup, so repeated `id=` params
     // collapse to the last one and every other attorney comes back unresolved. Its `docket`
     // filter returns the roster this docket needs instead, cursor-paginated.
     const attorneyMap = new Map<number, AttorneyDetail>();
-    const unresolved = new Set(allAttorneyIds);
-    let attorneyCursor = unresolved.size > 0 ? (rosterCursor ?? null) : null;
+    let attorneyCursor = progress.cursor;
     for (let fetched = 0; fetched < ATTORNEY_PAGE_LIMIT && unresolved.size > 0; fetched++) {
       let attPage: CourtListenerPage<AttorneyDetail>;
       try {
@@ -1366,8 +1366,17 @@ export class CourtListenerService {
       for (const att of attPage.results) {
         if (unresolved.delete(att.id)) attorneyMap.set(att.id, att);
       }
+      if (!unresolved.size || attPage.next === null) {
+        attorneyCursor = null;
+        break;
+      }
       attorneyCursor = extractCursor(attPage.next);
-      if (!attorneyCursor) break;
+      if (!attorneyCursor) {
+        throw serviceUnavailable(
+          'CourtListener returned an unusable attorney roster link. Retry this parties page with the same inputs.',
+          { reason: 'invalid_roster_page' },
+        );
+      }
     }
     if (unresolved.size > 0) {
       // Say so rather than emitting blank names as if upstream had no record of them.
@@ -1389,7 +1398,7 @@ export class CourtListenerService {
           attorney_id: rel.attorney_id,
           resolution: detail
             ? ('resolved' as const)
-            : attorneyCursor || rosterCursor
+            : attorneyCursor || !fromStart || !unresolved.has(rel.attorney_id)
               ? ('not_fetched' as const)
               : ('not_found' as const),
           name: detail?.name ?? '',
@@ -1426,8 +1435,12 @@ export class CourtListenerService {
       attorney_resolution: {
         status: unresolved.size === 0 ? 'resolved' : attorneyCursor ? 'capped' : 'exhausted',
         unresolved_ids: [...unresolved],
-        next_cursor: attorneyCursor,
+        next_cursor:
+          attorneyCursor && unresolved.size > 0
+            ? roster.encode({ cursor: attorneyCursor, remaining: [...unresolved], fromStart })
+            : null,
         ...(rosterCursor && { continued: true as const }),
+        ...(!fromStart && { incomplete_history: true as const }),
       },
       // Cursor-paginated: `next` carries an opaque `cursor=` token, so hand that token
       // straight back — the same derivation used for /attorneys/ above.
