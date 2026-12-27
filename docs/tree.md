@@ -1,6 +1,6 @@
 # courtlistener-mcp-server - Directory Structure
 
-Generated on: 2026-12-21 16:42:17
+Generated on: 2026-12-27 18:37:09
 
 ```text
 courtlistener-mcp-server/
@@ -143,7 +143,6 @@ courtlistener-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/

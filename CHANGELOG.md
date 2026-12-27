@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.10.3](changelog/0.10.x/0.10.3.md) — 2026-12-27
+
+Supports Supreme Court dockets in docket search and retrieval, exposes CourtListener hosted local_path on opinions, adds filter-only search, judge name filtering, and the limit alias, and adapts rate-limit waits to numeric Retry-After on mcp-ts-core 0.13.29.
+
 ## [0.10.2](changelog/0.10.x/0.10.2.md) — 2026-12-21
 
 Attorney lookups retain progress across roster pages, and all four keyword searches accept query as an alias for q.
