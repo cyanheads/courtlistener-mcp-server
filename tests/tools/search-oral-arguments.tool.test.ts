@@ -166,6 +166,64 @@ describe('searchOralArgumentsTool', () => {
         ctx,
       );
     });
+
+    it('rejects explicit empty q even when court is provided (#39/#111)', async () => {
+      mockSvc.searchOralArguments = vi.fn();
+      const ctx = createMockContext({ errors: searchOralArgumentsTool.errors });
+      const input = searchOralArgumentsTool.input.parse({ q: '', court: 'scotus' });
+      await expect(searchOralArgumentsTool.handler(input, ctx)).rejects.toMatchObject({
+        data: { reason: 'empty_query' },
+      });
+      expect(mockSvc.searchOralArguments).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('filter-only search without q (#111)', () => {
+    it('synthesizes q="*" when q is omitted with a valid filter', async () => {
+      mockSvc.searchOralArguments = vi.fn().mockResolvedValue(baseAudioResult);
+      const ctx = createMockContext({ errors: searchOralArgumentsTool.errors });
+      const input = searchOralArgumentsTool.input.parse({
+        court: 'scotus',
+        argued_after: '2024-01-01',
+      });
+      const result = await searchOralArgumentsTool.handler(input, ctx);
+
+      expect(result.results).toHaveLength(1);
+      expect(mockSvc.searchOralArguments).toHaveBeenCalledWith(
+        expect.objectContaining({ q: '*', court: 'scotus', argued_after: '2024-01-01' }),
+        ctx,
+      );
+    });
+
+    it('formats empty filter-only notice cleanly without undefined or "*"', async () => {
+      mockSvc.searchOralArguments = vi
+        .fn()
+        .mockResolvedValue({ total: 0, results: [], nextCursor: null });
+      const ctx = createMockContext({ errors: searchOralArgumentsTool.errors });
+      const input = searchOralArgumentsTool.input.parse({
+        court: 'SCOTUS',
+        argued_after: '2024-01-01',
+      });
+      await searchOralArgumentsTool.handler(input, ctx);
+
+      const enrichment = getEnrichment(ctx);
+      expect(enrichment.notice).toContain('court="scotus"');
+      expect(enrichment.notice).toContain('argued_after=2024-01-01');
+      expect(enrichment.notice).not.toContain('undefined');
+      expect(enrichment.notice).not.toContain('*');
+    });
+
+    it('rejects omitted q when filters are absent or blank', async () => {
+      mockSvc.searchOralArguments = vi.fn();
+      for (const raw of [{}, { court: ',,,' }, { argued_after: '   ' }, { page_size: 5 }]) {
+        const ctx = createMockContext({ errors: searchOralArgumentsTool.errors });
+        const input = searchOralArgumentsTool.input.parse(raw);
+        await expect(searchOralArgumentsTool.handler(input, ctx)).rejects.toMatchObject({
+          data: { reason: 'empty_query' },
+        });
+      }
+      expect(mockSvc.searchOralArguments).not.toHaveBeenCalled();
+    });
   });
 
   // #40 — argued_after/argued_before share the /search/ date exposure.

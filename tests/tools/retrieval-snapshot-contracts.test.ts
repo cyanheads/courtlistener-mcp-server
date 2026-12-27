@@ -22,12 +22,20 @@ const secondDocumentText = 'A separate exhibit from another filing. '.repeat(170
 const paths: string[] = [];
 let owner: number;
 let text: string;
+let scotusEntryOwner: string;
+let scotusDocStatus: number;
+let scotusTransientFailures: number;
+let docket9CourtId: string;
 
 beforeEach(() => {
   vi.useFakeTimers({ now: new Date(start) });
   paths.length = 0;
   owner = 9;
   text = longText;
+  scotusEntryOwner = 'https://snapshot.invalid/api/rest/v4/scotus-docket-entries/879174/';
+  scotusDocStatus = 200;
+  scotusTransientFailures = 0;
+  docket9CourtId = 'cand';
   vi.stubGlobal('fetch', async (input: string) => {
     const url = new URL(input);
     expect(url.origin).toBe('https://snapshot.invalid');
@@ -39,7 +47,7 @@ beforeEach(() => {
       case '/opinions/':
         return Response.json({ results: [{ id: 10, plain_text: text }], next: null });
       case '/dockets/9/':
-        return Response.json({ id: 9, court_id: 'scotus', docket_number: '22-100' });
+        return Response.json({ id: 9, court_id: docket9CourtId, docket_number: '22-100' });
       case '/docket-entries/':
         return Response.json({
           results: [
@@ -54,6 +62,98 @@ beforeEach(() => {
           ],
           count: 1,
           next: null,
+        });
+      case '/dockets/72483612/':
+        return Response.json({
+          id: 72483612,
+          court_id: 'scotus',
+          docket_number: '24-1132',
+          case_name: 'Purdue Pharma L.P. v. Accord Healthcare, Inc.',
+        });
+      case '/scotus-docket-entries/':
+        if (url.searchParams.get('docket') === '9') {
+          return Response.json({
+            results: [
+              {
+                id: 11,
+                docket: owner,
+                entry_number: null,
+                date_filed: '2025-06-17',
+                description: 'Flipped source entry',
+                scotus_documents: [{ id: 12, plain_text: text }],
+              },
+            ],
+            count: 1,
+            next: null,
+          });
+        }
+        return Response.json({
+          results: [
+            {
+              id: 879174,
+              docket: 'https://snapshot.invalid/api/rest/v4/dockets/72483612/',
+              entry_number: 363400,
+              date_filed: '2025-06-17',
+              description: 'Reply filed.',
+              scotus_documents: [
+                {
+                  id: 292018,
+                  document_number: 363400,
+                  attachment_number: 1,
+                  description: 'Main Document',
+                  is_available: true,
+                  page_count: 17,
+                  filepath_local: 'recap/gov.uscourts.scotus.72483612/doc1.pdf',
+                  absolute_url: '/docket/72483612/363400/1/purdue/',
+                },
+                {
+                  id: 292019,
+                  document_number: 363400,
+                  attachment_number: 2,
+                  description: 'Proof of Service',
+                  is_available: true,
+                  page_count: 2,
+                  filepath_local: 'recap/gov.uscourts.scotus.72483612/doc2.pdf',
+                  absolute_url: '/docket/72483612/363400/2/purdue/',
+                },
+              ],
+            },
+          ],
+          count: 1,
+          next: null,
+        });
+      case '/scotus-documents/292018/':
+        if (scotusTransientFailures > 0) {
+          scotusTransientFailures--;
+          return Response.json({ detail: 'Temporarily unavailable' }, { status: 503 });
+        }
+        if (scotusDocStatus !== 200) {
+          return Response.json({ detail: 'Error' }, { status: scotusDocStatus });
+        }
+        return Response.json({
+          id: 292018,
+          docket_entry: scotusEntryOwner,
+          document_number: 363400,
+          attachment_number: 1,
+          description: 'Main Document',
+          is_available: true,
+          page_count: 17,
+          filepath_local: 'recap/gov.uscourts.scotus.72483612/doc1.pdf',
+          absolute_url: '/docket/72483612/363400/1/purdue/',
+          plain_text: text,
+        });
+      case '/scotus-documents/292019/':
+        return Response.json({
+          id: 292019,
+          docket_entry: 'https://snapshot.invalid/api/rest/v4/scotus-docket-entries/879174/',
+          document_number: 363400,
+          attachment_number: 2,
+          description: 'Proof of Service',
+          is_available: true,
+          page_count: 2,
+          filepath_local: 'recap/gov.uscourts.scotus.72483612/doc2.pdf',
+          absolute_url: '/docket/72483612/363400/2/purdue/',
+          plain_text: secondDocumentText,
         });
       case '/audio/13/':
         return Response.json({ id: 13, stt_transcript: text });
@@ -101,10 +201,17 @@ const cases = [
     warm: ['/dockets/9/'],
   },
   {
-    label: 'selected docket',
+    label: 'selected docket (PACER)',
     tool: getDocketTool,
     input: { docket_id: 9, document_ids: [12] },
     cold: ['/dockets/9/', '/docket-entries/'],
+    warm: [],
+  },
+  {
+    label: 'selected docket (SCOTUS)',
+    tool: getDocketTool,
+    input: { docket_id: 72483612, document_ids: [292018] },
+    cold: ['/dockets/72483612/', '/scotus-docket-entries/', '/scotus-documents/292018/'],
     warm: [],
   },
   { label: 'audio', tool: getOralArgumentTool, input: { id: 13 }, cold: ['/audio/13/'], warm: [] },
@@ -198,8 +305,9 @@ it('keeps overlapping document selections independently warm in one docket', asy
     expect(paths).toEqual([]);
     expect(page.structuredContent).toMatchObject({
       kind: 'page',
+      entries_source: 'pacer',
       document_ids,
-      selected_documents: [{ id: document_ids[0], entry_id: 11 }],
+      selected_documents: [{ id: document_ids[0], uid: null, entry_id: 11 }],
       source_fetched_at: new Date().toISOString(),
     });
     expect(JSON.stringify(page.content)).toContain(
@@ -217,6 +325,97 @@ it('keeps overlapping document selections independently warm in one docket', asy
     expect(paths).toEqual([]);
     expect(replay).toEqual(page);
   }
+});
+
+it('caches multi-document SCOTUS selections (2+N cold, 0 warm), retries transient 503s, and never caches detail failures', async () => {
+  // Multi-doc selection: 2 + 2 = 4 cold requests, 0 warm.
+  const multiArgs = { docket_id: 72483612, document_ids: [292018, 292019] };
+  paths.length = 0;
+  const outline = await runToolContract(getDocketTool, multiArgs, { context });
+  expect(outline.isError).not.toBe(true);
+  expect(paths).toEqual([
+    '/dockets/72483612/',
+    '/scotus-docket-entries/',
+    '/scotus-documents/292018/',
+    '/scotus-documents/292019/',
+  ]);
+  const cursor =
+    getDocketTool.output.parse(outline.structuredContent).retrieval?.next_cursor ?? undefined;
+  expect(cursor).toBeTypeOf('string');
+
+  paths.length = 0;
+  const warmPage = await runToolContract(getDocketTool, { ...multiArgs, cursor }, { context });
+  expect(warmPage.isError).not.toBe(true);
+  expect(paths).toEqual([]);
+  expect(warmPage.structuredContent).toMatchObject({
+    kind: 'page',
+    entries_source: 'scotus',
+    selected_documents: [{ id: 292018, uid: 'scotus_292018', entry_id: 879174 }],
+  });
+
+  // Never caches a docket_entry ownership failure on cold replay.
+  vi.setSystemTime(later);
+  scotusEntryOwner = 'https://snapshot.invalid/api/rest/v4/scotus-docket-entries/999999/';
+  paths.length = 0;
+  const badOwner = await runToolContract(getDocketTool, { ...multiArgs, cursor }, { context });
+  expect(badOwner.structuredContent).toMatchObject({
+    error: { data: { reason: 'document_ownership_unverified' } },
+  });
+  // Stops on first detail failure (292018) without spending a request on 292019.
+  expect(paths).toEqual([
+    '/dockets/72483612/',
+    '/scotus-docket-entries/',
+    '/scotus-documents/292018/',
+  ]);
+
+  // Never caches a 404 on /scotus-documents/{id}/ either.
+  scotusEntryOwner = 'https://snapshot.invalid/api/rest/v4/scotus-docket-entries/879174/';
+  scotusDocStatus = 404;
+  paths.length = 0;
+  const missingDoc = await runToolContract(getDocketTool, { ...multiArgs, cursor }, { context });
+  expect(missingDoc.structuredContent).toMatchObject({
+    error: { data: { reason: 'not_found' } },
+  });
+  expect(paths).toEqual([
+    '/dockets/72483612/',
+    '/scotus-docket-entries/',
+    '/scotus-documents/292018/',
+  ]);
+
+  // Recovers through real withRetry loop when /scotus-documents/292018/ hits one transient 503 then 200.
+  scotusDocStatus = 200;
+  scotusTransientFailures = 1;
+  paths.length = 0;
+  const retryPromise = runToolContract(getDocketTool, { ...multiArgs, cursor }, { context });
+  await vi.runAllTimersAsync();
+  const recovered = await retryPromise;
+  expect(recovered.isError).not.toBe(true);
+  expect(paths).toEqual([
+    '/dockets/72483612/',
+    '/scotus-docket-entries/',
+    '/scotus-documents/292018/',
+    '/scotus-documents/292018/',
+    '/scotus-documents/292019/',
+  ]);
+});
+
+it('binds entries_source into retrieval cursor digests so source flips fail as stale_cursor', async () => {
+  const args = { docket_id: 9, document_ids: [12] };
+  const first = await runToolContract(getDocketTool, args, { context });
+  const parsed = getDocketTool.output.parse(first.structuredContent);
+  expect(parsed.entries_source).toBe('pacer');
+  const cursor = parsed.retrieval?.next_cursor ?? undefined;
+  expect(cursor).toBeTypeOf('string');
+
+  // Expire snapshot and flip docket 9 from PACER to SCOTUS with identical doc ID and text.
+  vi.setSystemTime(later);
+  docket9CourtId = 'scotus';
+  paths.length = 0;
+  const flipped = await runToolContract(getDocketTool, { ...args, cursor }, { context });
+  expect(paths).toEqual(['/dockets/9/', '/scotus-docket-entries/']);
+  expect(flipped.structuredContent).toMatchObject({
+    error: { data: { reason: 'stale_cursor' } },
+  });
 });
 
 it('never caches an ownership failure and keeps default docket listing live', async () => {

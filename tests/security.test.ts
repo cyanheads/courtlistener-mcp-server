@@ -44,12 +44,24 @@ beforeEach(() => {
 // ── Zod input validation — required fields ────────────────────────────────────
 
 describe('input validation — required fields rejected', () => {
-  it('searchOpinionsTool rejects missing q', () => {
-    expect(() => searchOpinionsTool.input.parse({})).toThrow();
+  it('searchOpinionsTool rejects omitted q without filters before any request', async () => {
+    mockSvc.searchOpinions = vi.fn();
+    const ctx = createMockContext({ errors: searchOpinionsTool.errors });
+    const input = searchOpinionsTool.input.parse({});
+    await expect(searchOpinionsTool.handler(input, ctx)).rejects.toMatchObject({
+      data: { reason: 'empty_query' },
+    });
+    expect(mockSvc.searchOpinions).not.toHaveBeenCalled();
   });
 
-  it('searchDocketsTool rejects missing q', () => {
-    expect(() => searchDocketsTool.input.parse({})).toThrow();
+  it('searchDocketsTool rejects omitted q without filters before any request', async () => {
+    mockSvc.searchDockets = vi.fn();
+    const ctx = createMockContext({ errors: searchDocketsTool.errors });
+    const input = searchDocketsTool.input.parse({});
+    await expect(searchDocketsTool.handler(input, ctx)).rejects.toMatchObject({
+      data: { reason: 'empty_query' },
+    });
+    expect(mockSvc.searchDockets).not.toHaveBeenCalled();
   });
 
   it('getOpinionTool rejects missing cluster_id', () => {
@@ -76,12 +88,24 @@ describe('input validation — required fields rejected', () => {
     expect(() => lookupCitationTool.input.parse({})).toThrow();
   });
 
-  it('searchJudgesTool rejects missing q', () => {
-    expect(() => searchJudgesTool.input.parse({})).toThrow();
+  it('searchJudgesTool rejects omitted q without filters before any request', async () => {
+    mockSvc.searchJudges = vi.fn();
+    const ctx = createMockContext({ errors: searchJudgesTool.errors });
+    const input = searchJudgesTool.input.parse({});
+    await expect(searchJudgesTool.handler(input, ctx)).rejects.toMatchObject({
+      data: { reason: 'empty_query' },
+    });
+    expect(mockSvc.searchJudges).not.toHaveBeenCalled();
   });
 
-  it('searchOralArgumentsTool rejects missing q', () => {
-    expect(() => searchOralArgumentsTool.input.parse({})).toThrow();
+  it('searchOralArgumentsTool rejects omitted q without filters before any request', async () => {
+    mockSvc.searchOralArguments = vi.fn();
+    const ctx = createMockContext({ errors: searchOralArgumentsTool.errors });
+    const input = searchOralArgumentsTool.input.parse({});
+    await expect(searchOralArgumentsTool.handler(input, ctx)).rejects.toMatchObject({
+      data: { reason: 'empty_query' },
+    });
+    expect(mockSvc.searchOralArguments).not.toHaveBeenCalled();
   });
 });
 

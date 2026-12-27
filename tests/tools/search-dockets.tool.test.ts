@@ -3,7 +3,7 @@
  * @module tests/tools/search-dockets.tool.test
  */
 
-import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { searchDocketsTool } from '@/mcp-server/tools/definitions/search-dockets.tool.js';
 import type { CourtListenerService } from '@/services/courtlistener/courtlistener-service.js';
@@ -289,6 +289,70 @@ describe('searchDocketsTool', () => {
         ctx,
       );
     });
+
+    it('rejects explicit empty q even when party_name is provided (#39/#111)', async () => {
+      mockSvc.searchDockets = vi.fn();
+      const ctx = createMockContext({ errors: searchDocketsTool.errors });
+      const input = searchDocketsTool.input.parse({ q: '', party_name: 'Purdue Pharma' });
+      await expect(searchDocketsTool.handler(input, ctx)).rejects.toMatchObject({
+        data: { reason: 'empty_query' },
+      });
+      expect(mockSvc.searchDockets).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('filter-only search without q (#111)', () => {
+    it('synthesizes q="*" and trims party_name when q is omitted', async () => {
+      mockSvc.searchDockets = vi.fn().mockResolvedValue(baseDocketResult);
+      const ctx = createMockContext({ errors: searchDocketsTool.errors });
+      const input = searchDocketsTool.input.parse({ party_name: '  Purdue Pharma  ' });
+      const result = await searchDocketsTool.handler(input, ctx);
+
+      expect(result.results).toHaveLength(1);
+      expect(mockSvc.searchDockets).toHaveBeenCalledWith(
+        expect.objectContaining({ q: '*', party_name: 'Purdue Pharma' }),
+        ctx,
+      );
+    });
+
+    it('omits whitespace-only party_name when q is supplied', async () => {
+      mockSvc.searchDockets = vi.fn().mockResolvedValue(baseDocketResult);
+      const ctx = createMockContext({ errors: searchDocketsTool.errors });
+      const input = searchDocketsTool.input.parse({ q: 'Purdue', party_name: '   ' });
+      await searchDocketsTool.handler(input, ctx);
+
+      expect(mockSvc.searchDockets).toHaveBeenCalledWith(
+        expect.objectContaining({ q: 'Purdue', party_name: undefined }),
+        ctx,
+      );
+    });
+
+    it('formats empty filter-only notice cleanly without undefined or "*"', async () => {
+      mockSvc.searchDockets = vi
+        .fn()
+        .mockResolvedValue({ total: 0, results: [], nextCursor: null });
+      const ctx = createMockContext({ errors: searchDocketsTool.errors });
+      const input = searchDocketsTool.input.parse({ party_name: 'Purdue Pharma', court: 'NYSB' });
+      await searchDocketsTool.handler(input, ctx);
+
+      const enrichment = getEnrichment(ctx);
+      expect(enrichment.notice).toContain('court="nysb"');
+      expect(enrichment.notice).toContain('party="Purdue Pharma"');
+      expect(enrichment.notice).not.toContain('undefined');
+      expect(enrichment.notice).not.toContain('*');
+    });
+
+    it('rejects omitted q when filters are absent or blank', async () => {
+      mockSvc.searchDockets = vi.fn();
+      for (const raw of [{}, { party_name: '   ' }, { court: ',,,' }, { include: ['parties'] }]) {
+        const ctx = createMockContext({ errors: searchDocketsTool.errors });
+        const input = searchDocketsTool.input.parse(raw);
+        await expect(searchDocketsTool.handler(input, ctx)).rejects.toMatchObject({
+          data: { reason: 'empty_query' },
+        });
+      }
+      expect(mockSvc.searchDockets).not.toHaveBeenCalled();
+    });
   });
 
   // #40 — malformed dates reached the /search/ endpoint and returned an opaque 400.
@@ -360,6 +424,7 @@ describe('searchDocketsTool', () => {
           sample_documents: [
             {
               id: 90000,
+              uid: null,
               description: 'Complaint',
               short_description: 'Initial filing',
               date_filed: '2011-04-15',
@@ -397,5 +462,302 @@ describe('searchDocketsTool', () => {
     expect(text).toContain('38pp');
     // the fabricated "**Documents:** 0" line is gone
     expect(text).not.toContain('**Documents:**');
+  });
+
+  // #109 — Supreme Court and other non-PACER search rows carry id: null and a
+  // source-prefixed uid; previously one SCOTUS row failed output validation for
+  // the entire page.
+  describe('Supreme Court and non-PACER sample documents (#109)', () => {
+    it('validates a mixed PACER and Supreme Court page through runToolContract without dropping rows', async () => {
+      mockSvc.searchDockets = vi.fn().mockResolvedValue({
+        total: 26086,
+        results: [
+          {
+            docket_id: 68276857,
+            caseName: 'MITCHELL v. RITE AID',
+            case_name_full: '',
+            court: 'District Court, E.D. Pennsylvania',
+            court_id: 'paed',
+            dateFiled: '2024-02-20',
+            dateTerminated: '2024-04-19',
+            docketNumber: '2:24-cv-00774',
+            pacer_case_id: '619212',
+            assignedTo: 'MIA ROBERTS PEREZ',
+            assigned_to_id: null,
+            referredTo: null,
+            referred_to_id: null,
+            cause: '42:1983 Civil Rights Act',
+            juryDemand: 'None',
+            suitNature: '440 Civil Rights: Other',
+            jurisdictionType: 'Federal Question',
+            party: ['NJ POLICE DEPARTMENT', 'RITE AID', 'PAUL F. MITCHELL'],
+            attorney: ['PAUL F. MITCHELL'],
+            firm: ['Paul F. Mitchell'],
+            recap_documents: [
+              {
+                id: 386949276,
+                uid: null,
+                description: 'COMPLAINT against NJ POLICE DEPARTMENT, RITE AID',
+                short_description: 'Complaint',
+                document_number: 1,
+                document_type: 'PACER Document',
+                entry_date_filed: '2024-02-20',
+                entry_number: 1,
+                filepath_local: null,
+                is_available: false,
+                page_count: null,
+              },
+            ],
+          },
+          {
+            docket_id: 66644635,
+            caseName:
+              'Christopher Stevens v. Rite Aid Corporation, dba Rite Aid Pharmacy, aka Eckerd Corporation, dba Rite Aid',
+            case_name_full:
+              'Christopher STEVENS v. RITE AID CORPORATION, dba Rite Aid Pharmacy, aka Eckerd Corporation, dba Rite Aid.',
+            court: 'Supreme Court of the United States',
+            court_id: 'scotus',
+            dateFiled: '2017-08-11',
+            dateTerminated: null,
+            docketNumber: '17-227',
+            pacer_case_id: '',
+            assignedTo: null,
+            assigned_to_id: null,
+            referredTo: null,
+            referred_to_id: null,
+            cause: '',
+            juryDemand: '',
+            suitNature: '',
+            jurisdictionType: '',
+            party: ['Rite Aid Corporation, et al.', 'Christopher Stevens'],
+            attorney: ['Alan J. Pierce', 'Allyson Ho'],
+            firm: ['Morgan Lewis & Bockius LLP'],
+            recap_documents: [
+              {
+                id: null,
+                uid: 'scotus_873210',
+                description:
+                  'Waiver of right of respondents Rite Aid Corporation, et al. to respond filed.',
+                short_description: '',
+                document_number: null,
+                document_type: null,
+                entry_date_filed: '2017-08-16',
+                entry_number: null,
+                filepath_local: null,
+                is_available: false,
+                page_count: null,
+              },
+            ],
+          },
+        ],
+        nextCursor: null,
+      });
+
+      const contract = await runToolContract(searchDocketsTool, { q: 'Rite Aid' });
+      expect(contract.isError).not.toBe(true);
+      const parsed = searchDocketsTool.output.parse(contract.structuredContent);
+      expect(parsed.results).toHaveLength(2);
+      expect(parsed.results[0]!.sample_documents[0]).toMatchObject({
+        id: 386949276,
+        uid: null,
+        is_available: false,
+      });
+      expect(parsed.results[1]!.sample_documents[0]).toMatchObject({
+        id: null,
+        uid: 'scotus_873210',
+        document_type: '',
+        document_number: null,
+        entry_number: null,
+        is_available: false,
+      });
+
+      const text = (contract.content[0] as { text: string }).text;
+      // PACER unavailable row keeps [requires PACER] and renders both id and null uid.
+      expect(text).toContain('ID 386949276 | UID null #1 entry #1:');
+      expect(text).toContain('[PACER Document] [requires PACER]');
+      // SCOTUS unavailable row renders null id, uid, and [unavailable] (not [requires PACER]).
+      expect(text).toContain('ID null | UID scotus_873210 #N/A:');
+      expect(text).toContain(
+        'Waiver of right of respondents Rite Aid Corporation, et al. to respond filed. (2017-08-16) [unavailable]',
+      );
+    });
+
+    it('preserves stored Supreme Court filing metadata and arbitrary non-scotus uid prefixes', async () => {
+      mockSvc.searchDockets = vi.fn().mockResolvedValue({
+        total: 2,
+        results: [
+          {
+            docket_id: 75570286,
+            caseName: 'Patricia Adams, et al. v. The Medical Protective Company, et al.',
+            case_name_full: '',
+            court: 'Supreme Court of the United States',
+            court_id: 'scotus',
+            dateFiled: '2026-12-21',
+            dateTerminated: null,
+            docketNumber: '26-100',
+            pacer_case_id: '',
+            assignedTo: null,
+            assigned_to_id: null,
+            referredTo: null,
+            referred_to_id: null,
+            cause: '',
+            juryDemand: '',
+            suitNature: '',
+            jurisdictionType: '',
+            party: ['Patricia Adams'],
+            attorney: ['Robert A. Winter, Jr.'],
+            firm: [],
+            recap_documents: [
+              {
+                id: null,
+                uid: 'scotus_1257911',
+                description:
+                  'Petition for a writ of certiorari filed. (Response due January 22, 2027)',
+                short_description: 'Petition',
+                document_number: 438282,
+                document_type: null,
+                entry_date_filed: '2026-12-21',
+                entry_number: 438282,
+                filepath_local:
+                  'recap/gov.uscourts.scotus.75570286/gov.uscourts.scotus.75570286.2026-12-21.438282.1.pdf',
+                is_available: true,
+                page_count: 38,
+              },
+            ],
+          },
+          {
+            docket_id: 99000001,
+            caseName: 'Example Non-PACER Docket',
+            case_name_full: '',
+            court: 'Example Non-PACER Court',
+            court_id: 'tx',
+            dateFiled: '2026-01-05',
+            dateTerminated: null,
+            docketNumber: '26-0001',
+            pacer_case_id: '',
+            assignedTo: null,
+            assigned_to_id: null,
+            referredTo: null,
+            referred_to_id: null,
+            cause: '',
+            juryDemand: '',
+            suitNature: '',
+            jurisdictionType: '',
+            recap_documents: [
+              {
+                id: null,
+                uid: 'txapp_55120',
+                description: 'Brief of Appellant',
+                short_description: 'Brief',
+                document_number: 2,
+                document_type: null,
+                entry_date_filed: '2026-01-06',
+                entry_number: 2,
+                filepath_local: null,
+                is_available: false,
+                page_count: 14,
+              },
+            ],
+          },
+        ],
+        nextCursor: null,
+      });
+
+      const contract = await runToolContract(searchDocketsTool, { q: '*', court: 'scotus' });
+      expect(contract.isError).not.toBe(true);
+      const parsed = searchDocketsTool.output.parse(contract.structuredContent);
+
+      expect(parsed.results[0]!.sample_documents[0]).toEqual({
+        id: null,
+        uid: 'scotus_1257911',
+        description: 'Petition for a writ of certiorari filed. (Response due January 22, 2027)',
+        short_description: 'Petition',
+        date_filed: '2026-12-21',
+        document_number: 438282,
+        entry_number: 438282,
+        document_type: '',
+        page_count: 38,
+        filepath_local:
+          'https://storage.courtlistener.com/recap/gov.uscourts.scotus.75570286/gov.uscourts.scotus.75570286.2026-12-21.438282.1.pdf',
+        is_available: true,
+      });
+      expect(parsed.results[1]!.sample_documents[0]).toMatchObject({
+        id: null,
+        uid: 'txapp_55120',
+        is_available: false,
+      });
+
+      const text = (contract.content[0] as { text: string }).text;
+      expect(text).toContain('ID null | UID scotus_1257911 #438282 entry #438282:');
+      expect(text).toContain('38pp [available]');
+      expect(text).toContain(
+        'https://storage.courtlistener.com/recap/gov.uscourts.scotus.75570286/gov.uscourts.scotus.75570286.2026-12-21.438282.1.pdf',
+      );
+      expect(text).toContain('ID null | UID txapp_55120 #2 entry #2:');
+      expect(text).toContain('14pp [unavailable]');
+    });
+
+    it('renders both id and uid independently when both are populated (format-parity)', () => {
+      const output = searchDocketsTool.output.parse({
+        results: [
+          {
+            docket_id: 1,
+            case_name: 'Synthetic Parity Case',
+            case_name_full: '',
+            court: 'Test Court',
+            court_id: 'cand',
+            date_filed: '2026-01-01',
+            date_terminated: null,
+            docket_number: '1',
+            pacer_case_id: null,
+            assigned_to: null,
+            assigned_to_id: null,
+            referred_to: null,
+            referred_to_id: null,
+            cause: '',
+            jury_demand: '',
+            suit_nature: '',
+            jurisdiction_type: '',
+            party_count: 0,
+            attorney_count: 0,
+            firm_count: 0,
+            sample_documents: [
+              {
+                id: 777,
+                uid: 'custom_777',
+                description: 'Filing',
+                short_description: null,
+                date_filed: '2026-01-01',
+                document_number: 1,
+                entry_number: 1,
+                document_type: '',
+                page_count: 2,
+                filepath_local: null,
+                is_available: true,
+              },
+            ],
+          },
+        ],
+        next_cursor: null,
+        coverage_note: 'note',
+      });
+      const text = (searchDocketsTool.format!(output)[0] as { text: string }).text;
+      expect(text).toContain('ID 777 | UID custom_777');
+    });
+
+    it('uses non-PACER-safe coverage_note and sample_documents descriptions', async () => {
+      mockSvc.searchDockets = vi
+        .fn()
+        .mockResolvedValue({ total: 0, results: [], nextCursor: null });
+      const res = await runToolContract(searchDocketsTool, { court: 'scotus' });
+      expect(res.isError).not.toBe(true);
+      const parsed = searchDocketsTool.output.parse(res.structuredContent);
+      expect(parsed.coverage_note).toContain('Supreme Court');
+      expect(parsed.coverage_note).toContain('non-PACER');
+      const docShape =
+        searchDocketsTool.output.shape.results.element.shape.sample_documents.element.shape;
+      expect(docShape.filepath_local.description).toContain('CourtListener storage URL');
+      expect(docShape.document_number.description).toContain('Supreme Court');
+    });
   });
 });

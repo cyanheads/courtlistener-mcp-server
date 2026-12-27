@@ -209,15 +209,14 @@ export const lookupCourtsTool = tool('courtlistener_lookup_courts', {
         )
           throw error;
         const retryAfter = error.data?.retryAfter;
-        const retryValue = typeof retryAfter === 'string' ? retryAfter.trim() : '';
-        const retrySeconds = /^\d+$/.test(retryValue)
-          ? Number(retryValue)
-          : Math.max(0, (Date.parse(retryValue) - Date.now()) / 1000);
+        const retrySeconds =
+          typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter >= 0
+            ? retryAfter
+            : undefined;
         liveRecords = {
           status: 'unavailable',
           reason: rateLimited ? 'rate_limited' : 'service_unavailable',
-          ...(Number.isFinite(retrySeconds) &&
-            retrySeconds >= 0 && { retry_after_seconds: retrySeconds }),
+          ...(retrySeconds !== undefined && { retry_after_seconds: retrySeconds }),
         };
       }
     }

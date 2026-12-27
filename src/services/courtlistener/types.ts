@@ -64,6 +64,8 @@ export interface Opinion {
   html_lawbox?: string;
   html_with_citations?: string;
   id: number;
+  /** Relative storage path for CourtListener's hosted binary copy; null or omitted when not stored. */
+  local_path?: string | null;
   /** URI strings pointing to cited opinions (e.g., ".../opinions/12345/"). */
   opinions_cited?: string[];
   per_curiam: boolean;
@@ -123,10 +125,12 @@ export interface DocketSearchResult {
   /** Party names. `party_name` is the *input* filter; the response key is `party`. */
   party?: string[];
   recap_documents?: Array<{
-    id: number;
+    id: number | null;
+    /** Source-prefixed identifier for non-PACER documents (e.g. "scotus_1257911"); null for PACER rows. */
+    uid?: string | null;
     description: string;
     document_number: number | null;
-    document_type?: string;
+    document_type?: string | null;
     /** Date the parent docket entry was filed — the response has no `date_filed`. */
     entry_date_filed?: string;
     entry_number?: number | null;
@@ -141,6 +145,9 @@ export interface DocketSearchResult {
   /** Nature-of-suit label, usually code-prefixed (e.g. "830 Patent"); empty for non-civil dockets. */
   suitNature?: string;
 }
+
+/** Which upstream entry collection populated a docket's entries. */
+export type DocketEntriesSource = 'pacer' | 'scotus';
 
 /** Full docket from /dockets/{id}/. */
 export interface Docket {
@@ -159,17 +166,19 @@ export interface Docket {
   date_last_filing?: string | null;
   date_terminated: string | null;
   docket_entries: DocketEntry[];
-  /** Total entry count from /docket-entries/; null when upstream supplies no numeric count. */
+  /** Total entry count from /docket-entries/ or /scotus-docket-entries/; null when upstream supplies no numeric count. */
   docket_entries_count?: number | null;
   /**
-   * Next page number to fetch from /docket-entries/?docket=...&page=N; null when the fetched
-   * page is the last accessible page. /docket-entries/ is page-paginated (its `next` is a `...&page=N` URL, not a
-   * cursor token), so this is populated as a stringified page number — set the same way
-   * docket_entries_count is, from the /docket-entries/ response.
+   * Next page number to fetch from /docket-entries/ or /scotus-docket-entries/?docket=...&page=N;
+   * null when the fetched page is the last accessible page. Both endpoints are page-paginated
+   * (their `next` is a `...&page=N` URL, not a cursor token), so this is populated as a
+   * stringified page number — set the same way docket_entries_count is.
    */
   docket_entries_next_page?: string | null;
   docket_entries_overflow?: { remaining_entries: number | null };
   docket_number: string;
+  /** Upstream entry collection that populated `docket_entries` ('scotus' vs 'pacer'). */
+  entries_source?: DocketEntriesSource;
   id: number;
   jurisdiction_type: string;
   jury_demand: string;
@@ -179,31 +188,52 @@ export interface Docket {
   referred_to_str: string | null;
 }
 
-/** A single docket entry. */
+/** A single document attached to a PACER/RECAP or Supreme Court docket entry. */
+export interface DocketDocument {
+  absolute_url?: string | null;
+  attachment_number: number | null;
+  description: string;
+  /**
+   * Document number. /docket-entries/ serializes this as a string ("1" or "70-1");
+   * /scotus-docket-entries/ serializes it as an integer (e.g. 363400). (The /search/
+   * endpoint returns it as an int — see DocketSearchResult.)
+   */
+  document_number: number | string | null;
+  filepath_local: string | null;
+  id: number;
+  is_available?: boolean | null;
+  page_count: number | null;
+  /** Embedded extracted filing text; null/absent is distinct from empty text. */
+  plain_text?: string | null;
+}
+
+/** Supreme Court filing document from /scotus-docket-entries/ embeds or /scotus-documents/{id}/. */
+export interface ScotusDocument extends DocketDocument {
+  /** Owning /scotus-docket-entries/{id}/ resource URI (present on /scotus-documents/{id}/, absent on list embeds). */
+  docket_entry?: string | null;
+  resource_uri?: string | null;
+  url?: string | null;
+}
+
+/** A single docket entry from /docket-entries/ (PACER) or /scotus-docket-entries/ (Supreme Court). */
 export interface DocketEntry {
   date_filed: string;
   description: string;
-  /** Explicit owning docket relation from /docket-entries/; never infer from document URLs. */
+  /** Explicit owning docket relation from /docket-entries/ or /scotus-docket-entries/; never infer from document URLs. */
   docket?: string | number | null;
   entry_number: number | null;
   id: number;
-  recap_documents: Array<{
-    id: number;
-    /**
-     * PACER document number. The /docket-entries/ endpoint serializes this as a
-     * string ("1"); attachments can be non-integer ("70-1"). (The /search/ endpoint
-     * returns it as an int — see DocketSearchResult.)
-     */
-    document_number: number | string | null;
-    attachment_number: number | null;
-    description: string;
-    is_available?: boolean | null;
-    /** Embedded extracted filing text; null/absent is distinct from empty text. */
-    plain_text?: string | null;
-    absolute_url?: string | null;
-    page_count: number | null;
-    filepath_local: string | null;
-  }>;
+  /** Attached documents from /docket-entries/ (PACER/RECAP). */
+  recap_documents?: DocketDocument[];
+  /** Attached documents from /scotus-docket-entries/ (Supreme Court). */
+  scotus_documents?: ScotusDocument[];
+}
+
+/** A single Supreme Court docket entry from /scotus-docket-entries/. */
+export interface ScotusDocketEntry extends DocketEntry {
+  resource_uri?: string | null;
+  scotus_documents: ScotusDocument[];
+  sequence_number?: string | null;
 }
 
 /**

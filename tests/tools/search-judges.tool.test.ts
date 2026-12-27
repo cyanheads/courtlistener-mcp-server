@@ -309,6 +309,114 @@ describe('searchJudgesTool', () => {
         ctx,
       );
     });
+
+    it('rejects explicit empty q even when name or court is provided (#39/#111)', async () => {
+      mockSvc.searchJudges = vi.fn();
+      const ctx = createMockContext({ errors: searchJudgesTool.errors });
+      const input = searchJudgesTool.input.parse({ q: '', name: 'Alito', court: 'scotus' });
+      await expect(searchJudgesTool.handler(input, ctx)).rejects.toMatchObject({
+        data: { reason: 'empty_query' },
+      });
+      expect(mockSvc.searchJudges).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('name filter and filter-only search (#111/#112)', () => {
+    it('forwards trimmed name without q by synthesizing q="*"', async () => {
+      mockSvc.searchJudges = vi.fn().mockResolvedValue(basePersonResult);
+      const ctx = createMockContext({ errors: searchJudgesTool.errors });
+      const input = searchJudgesTool.input.parse({ name: '  Alito  ' });
+      await searchJudgesTool.handler(input, ctx);
+
+      expect(mockSvc.searchJudges).toHaveBeenCalledWith(
+        expect.objectContaining({ q: '*', name: 'Alito' }),
+        ctx,
+      );
+    });
+
+    it('combines trimmed name and appointer with q, court, and political_affiliation', async () => {
+      mockSvc.searchJudges = vi.fn().mockResolvedValue(basePersonResult);
+      const ctx = createMockContext({ errors: searchJudgesTool.errors });
+      const input = searchJudgesTool.input.parse({
+        q: 'Alito',
+        name: '  Oldham  ',
+        appointer: '  Trump  ',
+        court: 'ca5',
+        political_affiliation: 'r',
+      });
+      await searchJudgesTool.handler(input, ctx);
+
+      expect(mockSvc.searchJudges).toHaveBeenCalledWith(
+        expect.objectContaining({
+          q: 'Alito',
+          name: 'Oldham',
+          appointer: 'Trump',
+          court: 'ca5',
+          political_affiliation: 'r',
+        }),
+        ctx,
+      );
+    });
+
+    it('omits whitespace-only name and appointer when q is supplied', async () => {
+      mockSvc.searchJudges = vi.fn().mockResolvedValue(basePersonResult);
+      const ctx = createMockContext({ errors: searchJudgesTool.errors });
+      const input = searchJudgesTool.input.parse({ q: 'Alito', name: '   ', appointer: '  ' });
+      await searchJudgesTool.handler(input, ctx);
+
+      expect(mockSvc.searchJudges).toHaveBeenCalledWith(
+        expect.objectContaining({ q: 'Alito', name: undefined, appointer: undefined }),
+        ctx,
+      );
+    });
+
+    it('rejects omitted q when name, appointer, and court are absent or blank', async () => {
+      mockSvc.searchJudges = vi.fn();
+      for (const raw of [
+        {},
+        { name: '   ' },
+        { appointer: '   ' },
+        { court: ',,,' },
+        { page_size: 5 },
+      ]) {
+        const ctx = createMockContext({ errors: searchJudgesTool.errors });
+        const input = searchJudgesTool.input.parse(raw);
+        await expect(searchJudgesTool.handler(input, ctx)).rejects.toMatchObject({
+          data: { reason: 'empty_query' },
+        });
+      }
+      expect(mockSvc.searchJudges).not.toHaveBeenCalled();
+    });
+
+    it('includes name in empty-result notices both with and without q', async () => {
+      mockSvc.searchJudges = vi.fn().mockResolvedValue({ total: 0, results: [], nextCursor: null });
+
+      const ctxNoQ = createMockContext({ errors: searchJudgesTool.errors });
+      await searchJudgesTool.handler(
+        searchJudgesTool.input.parse({ name: 'NoSuchJudge', court: 'CA9' }),
+        ctxNoQ,
+      );
+      const noQNotice = getEnrichment(ctxNoQ).notice;
+      expect(noQNotice).toContain('name="NoSuchJudge"');
+      expect(noQNotice).toContain('court="ca9"');
+      expect(noQNotice).not.toContain('undefined');
+      expect(noQNotice).not.toContain('*');
+
+      const ctxWithQ = createMockContext({ errors: searchJudgesTool.errors });
+      await searchJudgesTool.handler(
+        searchJudgesTool.input.parse({ q: 'clerk', name: 'NoSuchJudge' }),
+        ctxWithQ,
+      );
+      const withQNotice = getEnrichment(ctxWithQ).notice;
+      expect(withQNotice).toContain('"clerk"');
+      expect(withQNotice).toContain('name="NoSuchJudge"');
+    });
+
+    it('directs targeted judge-name lookups to name and broader queries to q', () => {
+      expect(searchJudgesTool.description).toContain('name');
+      expect(searchJudgesTool.input.shape.q.description).toContain('name');
+      expect(searchJudgesTool.input.shape.name.description).toContain('name');
+    });
   });
 
   it('formats output including current_position.court_id', () => {

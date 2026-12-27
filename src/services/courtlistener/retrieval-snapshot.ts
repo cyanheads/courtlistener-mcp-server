@@ -83,7 +83,9 @@ export async function readRetrievalSnapshot<T>(options: {
       discard(olderKey, older);
     }
     /** Retain exactly the serialized length, independent of the serializer's allocation. */
-    snapshots.set(key, { payload: Uint8Array.from(payload), fetchedAt });
+    const copy = new Uint8Array(payload.byteLength);
+    copy.set(payload);
+    snapshots.set(key, { payload: copy, fetchedAt });
     retainedBytes += payload.byteLength;
   }
   return { value, fetchedAt: new Date(fetchedAt).toISOString() };

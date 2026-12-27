@@ -11,6 +11,7 @@ import { getOralArgumentTool } from '@/mcp-server/tools/definitions/get-oral-arg
 import { lookupCitationTool } from '@/mcp-server/tools/definitions/lookup-citation.tool.js';
 import { searchDocketsTool } from '@/mcp-server/tools/definitions/search-dockets.tool.js';
 import { searchJudgesTool } from '@/mcp-server/tools/definitions/search-judges.tool.js';
+import { searchOpinionsTool } from '@/mcp-server/tools/definitions/search-opinions.tool.js';
 import { searchOralArgumentsTool } from '@/mcp-server/tools/definitions/search-oral-arguments.tool.js';
 import type { CourtListenerService } from '@/services/courtlistener/courtlistener-service.js';
 import * as service from '@/services/courtlistener/courtlistener-service.js';
@@ -29,14 +30,29 @@ const cases = [
     run: () => runToolContract(lookupCitationTool, { citation: 'x'.repeat(64_001) }),
   },
   {
+    definition: searchOpinionsTool,
+    reason: 'empty_query',
+    run: () => runToolContract(searchOpinionsTool, {}),
+  },
+  {
     definition: searchJudgesTool,
     reason: 'empty_query',
     run: () => runToolContract(searchJudgesTool, { q: ' ' }),
   },
   {
+    definition: searchJudgesTool,
+    reason: 'empty_query',
+    run: () => runToolContract(searchJudgesTool, {}),
+  },
+  {
     definition: searchDocketsTool,
     reason: 'empty_query',
     run: () => runToolContract(searchDocketsTool, { q: ' ' }),
+  },
+  {
+    definition: searchDocketsTool,
+    reason: 'empty_query',
+    run: () => runToolContract(searchDocketsTool, {}),
   },
   {
     definition: searchDocketsTool,
@@ -47,6 +63,11 @@ const cases = [
     definition: searchOralArgumentsTool,
     reason: 'empty_query',
     run: () => runToolContract(searchOralArgumentsTool, { q: ' ' }),
+  },
+  {
+    definition: searchOralArgumentsTool,
+    reason: 'empty_query',
+    run: () => runToolContract(searchOralArgumentsTool, {}),
   },
   {
     definition: searchOralArgumentsTool,
@@ -85,7 +106,10 @@ describe('declared handler error recovery', () => {
       expect(result.structuredContent).toMatchObject({
         error: { code: contract.code, data: { reason, recovery: { hint: contract.recovery } } },
       });
-      if (reason === 'empty_query') expect(contract.recovery).toContain('q: "*"');
+      if (reason === 'empty_query') {
+        expect(contract.recovery).toContain('q: "*"');
+        expect(contract.recovery).toContain('omit q with a filter');
+      }
       expect(result.content).toEqual(
         expect.arrayContaining([
           expect.objectContaining({

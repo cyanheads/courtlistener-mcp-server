@@ -5,7 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { courtFilterGuidance } from '@/services/courtlistener/court-names.js';
+import { courtFilterGuidance, normalizeCourtFilter } from '@/services/courtlistener/court-names.js';
 import { getCourtListenerService } from '@/services/courtlistener/courtlistener-service.js';
 import {
   formatPageSizing,
@@ -31,19 +31,28 @@ function selectCurrentPosition(positions: PersonSearchPosition[]): PersonSearchP
 export const searchJudgesTool = tool('courtlistener_search_judges', {
   title: 'Search Judges',
   description:
-    'Search judge/person records by name, appointing president, court, or political affiliation. Returns biographical data, current position, and appointment summary. Use courtlistener_get_judge for full appointment history and education records.',
+    'Search judge/person records by name, appointing president, court, political affiliation, or biographical keywords. Use the name filter for targeted judge-name lookups (q also matches clerks and biographical text) and omit q when filtering by name, appointer, court, or political_affiliation alone. Returns biographical data, current position, and appointment summary. Use courtlistener_get_judge for full appointment history and education records.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: false },
-  inputAliases: { query: 'q' },
+  inputAliases: { query: 'q', limit: 'page_size' },
 
   input: z.object({
     q: z
       .string()
       .trim()
+      .optional()
       .describe(
-        'Search query for judge name, court, city, or keywords. Use "*" for a filter-only search.',
+        'Full-text query across judge records (biographical text, courts, cities, clerkships, keywords). Use the name filter for targeted judge-name lookups. Optional when at least one filter (name, appointer, court, political_affiliation) is set — omit q or pass "*" for a filter-only search.',
+      ),
+    name: z
+      .string()
+      .trim()
+      .optional()
+      .describe(
+        'Filter by judge name (e.g., "Alito", "Sotomayor"). Matches the person\'s name rather than biographical mentions like former clerks. Can be used without q or combined (AND) with q and other filters.',
       ),
     appointer: z
       .string()
+      .trim()
       .optional()
       .describe(
         'Filter by appointing president\'s last name (e.g., "Obama", "Trump", "Biden"). Matches against the appointer field in position records.',
@@ -202,27 +211,40 @@ export const searchJudgesTool = tool('courtlistener_search_judges', {
     {
       reason: 'empty_query',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'q is empty or whitespace-only after trimming — no request is sent.',
-      recovery: 'Supply search terms in q, or use q: "*" for a filter-only search.',
+      when: 'q is empty or whitespace-only after trimming, or q is omitted without any non-empty filter — no request is sent.',
+      recovery:
+        'Supply search terms in q, omit q with a filter, or use q: "*" for a filter-only search.',
     },
   ],
 
   async handler(input, ctx) {
-    ctx.log.info('courtlistener_search_judges', { q: input.q });
+    ctx.log.info('courtlistener_search_judges', { q: input.q, name: input.name });
 
     // Guard before the service call: a blank query would otherwise spend one of the
     // free tier's published 125 daily requests (actual limits vary by token tier) and
     // return unrelated records.
-    if (!input.q) {
+    const normalizedCourt = normalizeCourtFilter(input.court);
+    if (input.q !== undefined && !input.q) {
       throw ctx.fail('empty_query', 'The q parameter is empty or whitespace-only.');
     }
+    const hasFilter = Boolean(
+      input.name || input.appointer || normalizedCourt || input.political_affiliation,
+    );
+    if (input.q === undefined && !hasFilter) {
+      throw ctx.fail(
+        'empty_query',
+        'Provide search terms in q, or omit q with at least one non-empty filter (name, appointer, court, or political_affiliation).',
+      );
+    }
+    const effectiveQuery = input.q ?? '*';
 
     const svc = getCourtListenerService();
 
     const data = await svc.searchJudges(
       {
-        q: input.q,
-        appointer: input.appointer,
+        q: effectiveQuery,
+        name: input.name || undefined,
+        appointer: input.appointer || undefined,
         court: input.court,
         political_affiliation: input.political_affiliation,
         page_size: Math.min(input.page_size, 20),
@@ -272,12 +294,15 @@ export const searchJudgesTool = tool('courtlistener_search_judges', {
     ctx.enrich.total(data.total);
     if (results.length === 0) {
       const filters: string[] = [];
+      if (input.name) filters.push(`name="${input.name}"`);
       if (input.appointer) filters.push(`appointer="${input.appointer}"`);
-      if (input.court) filters.push(`court="${input.court}"`);
+      if (normalizedCourt) filters.push(`court="${normalizedCourt}"`);
       if (input.political_affiliation) filters.push(`affiliation=${input.political_affiliation}`);
       const filterHint = filters.length > 0 ? ` with filters: ${filters.join(', ')}` : '';
+      const target =
+        input.q !== undefined ? `"${input.q}"${filterHint}` : `filters: ${filters.join(', ')}`;
       ctx.enrich.notice(
-        `No judges matched "${input.q}"${filterHint}. Try broadening filters or revising search terms.${courtFilterGuidance(input.court)}`,
+        `No judges matched ${target}. Try broadening filters or revising search terms.${courtFilterGuidance(input.court)}`,
       );
     }
 

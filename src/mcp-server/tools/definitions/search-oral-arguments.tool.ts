@@ -5,7 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { courtFilterGuidance } from '@/services/courtlistener/court-names.js';
+import { courtFilterGuidance, normalizeCourtFilter } from '@/services/courtlistener/court-names.js';
 import { getCourtListenerService } from '@/services/courtlistener/courtlistener-service.js';
 import { findInvalidDates, ISO_DATE_HINT } from '@/services/courtlistener/dates.js';
 import {
@@ -21,14 +21,15 @@ export const searchOralArgumentsTool = tool('courtlistener_search_oral_arguments
   description:
     "Search appellate oral argument audio recordings — the largest public collection of oral argument audio. Returns recording metadata with two direct MP3 links per result (download_url at the originating court, local_path for CourtListener's durable copy), panel judge IDs, and transcript snippets where available. Panel judge IDs can be passed to courtlistener_get_judge for biographical context.",
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: false },
-  inputAliases: { query: 'q' },
+  inputAliases: { query: 'q', limit: 'page_size' },
 
   input: z.object({
     q: z
       .string()
       .trim()
+      .optional()
       .describe(
-        'Query terms matched against case name and transcribed argument text. Use "*" for a filter-only search.',
+        'Query terms matched against case name and transcribed argument text. Optional when at least one filter (court, argued_after, argued_before) is set — omit q or pass "*" for a filter-only search.',
       ),
     court: z
       .string()
@@ -139,8 +140,9 @@ export const searchOralArgumentsTool = tool('courtlistener_search_oral_arguments
     {
       reason: 'empty_query',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'q is empty or whitespace-only after trimming — no request is sent.',
-      recovery: 'Supply search terms in q, or use q: "*" for a filter-only search.',
+      when: 'q is empty or whitespace-only after trimming, or q is omitted without any non-empty filter — no request is sent.',
+      recovery:
+        'Supply search terms in q, omit q with a filter, or use q: "*" for a filter-only search.',
     },
     {
       reason: 'invalid_date',
@@ -156,9 +158,20 @@ export const searchOralArgumentsTool = tool('courtlistener_search_oral_arguments
     // Guard before the service call: both rejections would otherwise spend one of the
     // free tier's published 125 daily requests (actual limits vary by token tier) on
     // input that cannot return useful data.
-    if (!input.q) {
+    const normalizedCourt = normalizeCourtFilter(input.court);
+    if (input.q !== undefined && !input.q) {
       throw ctx.fail('empty_query', 'The q parameter is empty or whitespace-only.');
     }
+    const hasFilter = Boolean(
+      normalizedCourt || input.argued_after?.trim() || input.argued_before?.trim(),
+    );
+    if (input.q === undefined && !hasFilter) {
+      throw ctx.fail(
+        'empty_query',
+        'Provide search terms in q, or omit q with at least one non-empty filter (court, argued_after, or argued_before).',
+      );
+    }
+    const effectiveQuery = input.q ?? '*';
 
     const invalidDates = findInvalidDates({
       argued_after: input.argued_after,
@@ -175,7 +188,7 @@ export const searchOralArgumentsTool = tool('courtlistener_search_oral_arguments
 
     const data = await svc.searchOralArguments(
       {
-        q: input.q,
+        q: effectiveQuery,
         court: input.court,
         argued_after: input.argued_after,
         argued_before: input.argued_before,
@@ -210,12 +223,14 @@ export const searchOralArgumentsTool = tool('courtlistener_search_oral_arguments
     ctx.enrich.total(data.total);
     if (results.length === 0) {
       const filters: string[] = [];
-      if (input.court) filters.push(`court="${input.court}"`);
+      if (normalizedCourt) filters.push(`court="${normalizedCourt}"`);
       if (input.argued_after) filters.push(`argued_after=${input.argued_after}`);
       if (input.argued_before) filters.push(`argued_before=${input.argued_before}`);
       const filterHint = filters.length > 0 ? ` with filters: ${filters.join(', ')}` : '';
+      const target =
+        input.q !== undefined ? `"${input.q}"${filterHint}` : `filters: ${filters.join(', ')}`;
       ctx.enrich.notice(
-        `No oral argument recordings matched "${input.q}"${filterHint}. Try broadening date range or court filters.${courtFilterGuidance(input.court)}`,
+        `No oral argument recordings matched ${target}. Try broadening date range or court filters.${courtFilterGuidance(input.court)}`,
       );
     }
 

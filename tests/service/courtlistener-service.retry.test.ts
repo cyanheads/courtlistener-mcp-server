@@ -81,12 +81,12 @@ describe('429 fail-fast (#25)', () => {
     expect(err.message).not.toContain('failed after');
   });
 
-  it('carries the transport-captured Retry-After through withRetry to the agent (#52)', async () => {
-    // fetchWithTimeout attaches the upstream Retry-After header to the error data.
+  it('carries the transport-captured numeric Retry-After through withRetry to the agent (#52, #107)', async () => {
+    // fetchWithTimeout attaches the parsed numeric Retry-After to the error data.
     vi.mocked(fetchWithTimeout).mockRejectedValue(
       new McpError(JsonRpcErrorCode.RateLimited, 'Fetch failed. Status: 429', {
         status: 429,
-        retryAfter: '47',
+        retryAfter: 47,
         errorSource: 'FetchHttpError',
       }),
     );
@@ -94,9 +94,29 @@ describe('429 fail-fast (#25)', () => {
     const err = (await svc.searchOpinions({ q: 'test' }, ctx).catch((e) => e)) as McpError;
 
     // The wait time survives classification on both surfaces — data for routing, message for display.
-    expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: '47' });
+    expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: 47 });
     expect(err.message).toContain('Retry-After: 47s');
   });
+
+  it.each([-1, Number.NaN, Number.POSITIVE_INFINITY, '1'])(
+    'fails fast without blind backoff when retryAfter is invalid (%s) (#107)',
+    async (retryAfter) => {
+      vi.mocked(fetchWithTimeout).mockRejectedValue(
+        new McpError(JsonRpcErrorCode.RateLimited, 'Fetch failed. Status: 429', {
+          status: 429,
+          retryAfter,
+          errorSource: 'FetchHttpError',
+        }),
+      );
+
+      const err = (await svc.searchOpinions({ q: 'test' }, ctx).catch((e) => e)) as McpError;
+
+      expect(err).toBeInstanceOf(McpError);
+      expect(err.data).toMatchObject({ reason: 'rate_limited', retryable: false });
+      expect(err.data).not.toHaveProperty('retryAfter');
+      expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 describe('rate_limited recovery hint (#68)', () => {
@@ -110,8 +130,8 @@ describe('rate_limited recovery hint (#68)', () => {
     vi.clearAllMocks();
   });
 
-  /** A 429 the transport captured, with the header CourtListener sends alongside it. */
-  function mock429(retryAfter?: string) {
+  /** A 429 the transport captured, with the parsed numeric wait CourtListener sent. */
+  function mock429(retryAfter?: number) {
     vi.mocked(fetchWithTimeout).mockRejectedValue(
       new McpError(JsonRpcErrorCode.RateLimited, 'Fetch failed. Status: 429', {
         status: 429,
@@ -122,7 +142,7 @@ describe('rate_limited recovery hint (#68)', () => {
   }
 
   it('puts the calling tool declared hint on data.recovery.hint', async () => {
-    mock429('6695');
+    mock429(6695);
     const ctx = createMockContext({ errors: searchOpinionsTool.errors });
 
     const err = (await svc.searchOpinions({ q: 'test' }, ctx).catch((e) => e)) as {
@@ -134,7 +154,7 @@ describe('rate_limited recovery hint (#68)', () => {
 
   it('resolves the hint against the calling tool, not one copy shared by all of them', async () => {
     // Over the in-call wait cap, so the ladder surfaces the 429 instead of sleeping it out.
-    mock429('120');
+    mock429(120);
     // courtlistener_get_parties declares a longer hint — it spends 2+ requests per call.
     const ctx = createMockContext({ errors: getPartiesTool.errors });
 
@@ -148,7 +168,7 @@ describe('rate_limited recovery hint (#68)', () => {
   });
 
   it('omits recovery when the caller declares no rate_limited contract', async () => {
-    mock429('90');
+    mock429(90);
     const ctx = createMockContext();
 
     const err = (await svc.searchOpinions({ q: 'test' }, ctx).catch((e) => e)) as {
@@ -157,7 +177,7 @@ describe('rate_limited recovery hint (#68)', () => {
 
     // The resolver returns `{}` off-contract — no half-populated `recovery` key on the wire.
     expect(err.data).not.toHaveProperty('recovery');
-    expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: '90' });
+    expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: 90 });
   });
 
   it('leaves the 404 path resolving its hint from the request path', async () => {

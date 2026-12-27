@@ -5,7 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { courtFilterGuidance } from '@/services/courtlistener/court-names.js';
+import { courtFilterGuidance, normalizeCourtFilter } from '@/services/courtlistener/court-names.js';
 import {
   getCourtListenerService,
   OPINION_ORDERS,
@@ -25,14 +25,15 @@ export const searchOpinionsTool = tool('courtlistener_search_opinions', {
   description:
     'Full-text search across 9M+ written US court opinions with field-level filtering. Returns opinion cluster summaries with case metadata, citations, text previews, and individual opinion variants. Supports CourtListener field syntax (caseName:"roe v wade", court_id:scotus, judge:"Alito") and boolean operators (AND, OR, NOT). Use courtlistener_lookup_courts to find court IDs. CourtListener publishes free-tier limits of 5 req/min, 50/hr, 125/day; actual limits vary by token tier.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: false },
-  inputAliases: { query: 'q' },
+  inputAliases: { query: 'q', limit: 'page_size' },
 
   input: z.object({
     q: z
       .string()
       .trim()
+      .optional()
       .describe(
-        'Full-text query. Use "*" for a filter-only search. Supports field syntax (caseName:"roe v wade", court_id:scotus, judge:"Alito") and boolean operators (AND, OR, NOT).',
+        'Full-text query. Optional when at least one filter (court, filed_after, filed_before, status) is set — omit q or pass "*" for a filter-only search. Supports field syntax (caseName:"roe v wade", court_id:scotus, judge:"Alito") and boolean operators (AND, OR, NOT).',
       ),
     court: z
       .string()
@@ -211,8 +212,9 @@ export const searchOpinionsTool = tool('courtlistener_search_opinions', {
     {
       reason: 'empty_query',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'q is empty or whitespace-only after trimming — no request is sent.',
-      recovery: 'Supply search terms in q, or use q: "*" for a filter-only search.',
+      when: 'q is empty or whitespace-only after trimming, or q is omitted without any non-empty filter — no request is sent.',
+      recovery:
+        'Supply search terms in q, omit q with a filter, or use q: "*" for a filter-only search.',
     },
     {
       reason: 'invalid_date',
@@ -228,9 +230,20 @@ export const searchOpinionsTool = tool('courtlistener_search_opinions', {
     // Guard before the service call: both rejections would otherwise spend one of the
     // free tier's published 125 daily requests (actual limits vary by token tier) on
     // input that cannot return useful data.
-    if (!input.q) {
+    const normalizedCourt = normalizeCourtFilter(input.court);
+    if (input.q !== undefined && !input.q) {
       throw ctx.fail('empty_query', 'The q parameter is empty or whitespace-only.');
     }
+    const hasFilter = Boolean(
+      normalizedCourt || input.filed_after?.trim() || input.filed_before?.trim() || input.status,
+    );
+    if (input.q === undefined && !hasFilter) {
+      throw ctx.fail(
+        'empty_query',
+        'Provide search terms in q, or omit q with at least one non-empty filter (court, filed_after, filed_before, or status).',
+      );
+    }
+    const effectiveQuery = input.q ?? '*';
 
     const invalidDates = findInvalidDates({
       filed_after: input.filed_after,
@@ -247,7 +260,7 @@ export const searchOpinionsTool = tool('courtlistener_search_opinions', {
 
     const data = await svc.searchOpinions(
       {
-        q: input.q,
+        q: effectiveQuery,
         court: input.court,
         filed_after: input.filed_after,
         filed_before: input.filed_before,
@@ -296,16 +309,18 @@ export const searchOpinionsTool = tool('courtlistener_search_opinions', {
     });
 
     ctx.enrich.total(data.total);
-    ctx.enrich.echo(input.q);
+    ctx.enrich.echo(effectiveQuery);
     if (results.length === 0) {
       const filters: string[] = [];
-      if (input.court) filters.push(`court="${input.court}"`);
+      if (normalizedCourt) filters.push(`court="${normalizedCourt}"`);
       if (input.filed_after) filters.push(`filed_after=${input.filed_after}`);
       if (input.filed_before) filters.push(`filed_before=${input.filed_before}`);
       if (input.status) filters.push(`status=${input.status}`);
       const filterHint = filters.length > 0 ? ` with filters: ${filters.join(', ')}` : '';
+      const target =
+        input.q !== undefined ? `"${input.q}"${filterHint}` : `filters: ${filters.join(', ')}`;
       ctx.enrich.notice(
-        `No opinions matched "${input.q}"${filterHint}. Try broadening filters, checking field syntax, or revising search terms.${courtFilterGuidance(input.court)}`,
+        `No opinions matched ${target}. Try broadening filters, checking field syntax, or revising search terms.${courtFilterGuidance(input.court)}`,
       );
     }
 

@@ -34,7 +34,18 @@ vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => {
       const response = await fetch(url, opts);
       if (response.ok) return response;
       const body = await response.text().catch(() => '');
-      const retryAfter = response.headers.get('retry-after');
+      const retryAfterHeader = response.headers.get('retry-after')?.trim();
+      let retryAfter: number | undefined;
+      if (retryAfterHeader !== undefined && retryAfterHeader !== '') {
+        if (/^\d+$/.test(retryAfterHeader)) {
+          const parsed = Number(retryAfterHeader);
+          if (Number.isSafeInteger(parsed)) retryAfter = parsed;
+        } else {
+          const dateMs = Date.parse(retryAfterHeader);
+          if (Number.isFinite(dateMs))
+            retryAfter = Math.max(0, Math.ceil((dateMs - Date.now()) / 1000));
+        }
+      }
       throw new McpError(
         original.httpStatusToErrorCode(response.status) ?? JsonRpcErrorCode.InternalError,
         `Fetch failed for ${url}. Status: ${response.status}`,
@@ -42,7 +53,7 @@ vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => {
           status: response.status,
           statusText: response.statusText,
           body,
-          ...(retryAfter !== null && { retryAfter }),
+          ...(retryAfter !== undefined && { retryAfter }),
           errorSource: 'FetchHttpError',
         },
       );
@@ -57,6 +68,7 @@ import { lookupCourtsTool } from '@/mcp-server/tools/definitions/lookup-courts.t
 import {
   CourtListenerService,
   type CourtListenerServiceConfig,
+  disposeCourtListenerService,
   getCourtListenerService,
   initCourtListenerService,
 } from '@/services/courtlistener/courtlistener-service.js';
@@ -1216,11 +1228,19 @@ describe('rate-limit message content', () => {
     }
   });
 
-  it('forwards the upstream Retry-After onto the error data, not just the message (#52)', async () => {
+  it('forwards the upstream Retry-After onto the error data as a number, not just the message (#52, #107)', async () => {
     mockFetchResponse({ status: 429, ok: false, headers: { 'Retry-After': '47' }, body: '' });
     await expect(svc.searchOpinions({ q: 'test' }, ctx)).rejects.toMatchObject({
       message: expect.stringContaining('Retry-After: 47s'),
-      data: { reason: 'rate_limited', retryable: false, retryAfter: '47' },
+      data: { reason: 'rate_limited', retryable: false, retryAfter: 47 },
+    });
+  });
+
+  it('preserves Retry-After: 0 in error data and message (#107)', async () => {
+    mockFetchResponse({ status: 429, ok: false, headers: { 'Retry-After': '0' }, body: '' });
+    await expect(svc.searchOpinions({ q: 'test' }, ctx)).rejects.toMatchObject({
+      message: expect.stringContaining('Retry-After: 0s'),
+      data: { reason: 'rate_limited', retryable: false, retryAfter: 0 },
     });
   });
 
@@ -3111,5 +3131,956 @@ describe('raw upstream payloads validate through the tool output schema', () => 
     expect(new URL(entryUrls[0]!).searchParams.get('page')).toBe('1');
     expect(result.entries_page).toBe(1);
     expect(result.next_cursor).toBe('2');
+  });
+});
+
+// ── SCOTUS docket routing & document retrieval (#110) ────────────────────────
+
+describe('getDocket PACER vs SCOTUS routing (#110)', () => {
+  afterEach(() => {
+    disposeCourtListenerService();
+    vi.unstubAllGlobals();
+  });
+
+  it('characterizes PACER dockets: queries /docket-entries/ with PACER order_by and never touches SCOTUS endpoints', async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        requestedUrls.push(input);
+        const url = new URL(input);
+        if (url.pathname.endsWith('/dockets/5578727/')) {
+          return Response.json({
+            id: 5578727,
+            court_id: 'cand',
+            case_name: 'PACER Example v. Corp.',
+            case_name_full: '',
+            court: 'https://www.courtlistener.com/api/rest/v4/courts/cand/',
+            date_filed: '2024-01-01',
+            date_terminated: null,
+            docket_number: '3:24-cv-00001',
+            pacer_case_id: '458699',
+            assigned_to_str: null,
+            referred_to_str: null,
+            cause: '',
+            jury_demand: '',
+            jurisdiction_type: '',
+          });
+        }
+        if (url.pathname.endsWith('/docket-entries/')) {
+          return Response.json({
+            count: 1,
+            next: null,
+            previous: null,
+            results: [
+              {
+                id: 50001,
+                docket: 'https://www.courtlistener.com/api/rest/v4/dockets/5578727/',
+                entry_number: 1,
+                date_filed: '2024-01-02',
+                description: 'Complaint',
+                recap_documents: [
+                  {
+                    id: 90001,
+                    document_number: '1',
+                    attachment_number: null,
+                    description: 'Complaint PDF',
+                    is_available: true,
+                    page_count: 12,
+                    filepath_local: 'recap/gov.uscourts.cand.458699/doc1.pdf',
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected endpoint: ${url.pathname}`);
+      }),
+    );
+
+    initCourtListenerService(makeMockConfig(), makeMockStorage());
+    const listing = await runToolContract(getDocketTool, {
+      docket_id: 5578727,
+      entries_filed_from: '2024-01-01',
+      entries_filed_to: '2024-12-31',
+    });
+    expect(listing.isError).not.toBe(true);
+    expect(requestedUrls).toHaveLength(2);
+    const entryUrl = new URL(requestedUrls[1]!);
+    expect(entryUrl.pathname).toMatch(/\/docket-entries\/$/);
+    expect(entryUrl.searchParams.get('order_by')).toBe('entry_number');
+    expect(entryUrl.searchParams.get('date_filed__gte')).toBe('2024-01-01');
+    expect(entryUrl.searchParams.get('date_filed__lte')).toBe('2024-12-31');
+    expect(requestedUrls.every((u) => !u.includes('/scotus-'))).toBe(true);
+  });
+
+  // Fixtures cloned from live CourtListener v4 captures (#110).
+  const scotusDocket66644635 = () =>
+    structuredClone({
+      resource_uri: 'https://www.courtlistener.com/api/rest/v4/dockets/66644635/',
+      id: 66644635,
+      court: 'https://www.courtlistener.com/api/rest/v4/courts/scotus/',
+      court_id: 'scotus',
+      clusters: ['https://www.courtlistener.com/api/rest/v4/clusters/9334770/'],
+      audio_files: [],
+      assigned_to: null,
+      referred_to: null,
+      appeal_from_str: 'United States Court of Appeals for the Second Circuit',
+      assigned_to_str: '',
+      referred_to_str: '',
+      date_argued: null,
+      date_filed: '2017-08-11',
+      date_terminated: null,
+      date_last_filing: null,
+      case_name:
+        'Christopher Stevens v. Rite Aid Corporation, dba Rite Aid Pharmacy, aka Eckerd Corporation, dba Rite Aid',
+      case_name_full:
+        'Christopher STEVENS v. RITE AID CORPORATION, dba Rite Aid Pharmacy, aka Eckerd Corporation, dba Rite Aid.',
+      docket_number: '17-227',
+      pacer_case_id: '',
+      cause: '',
+      nature_of_suit: '',
+      jury_demand: '',
+      jurisdiction_type: '',
+    });
+
+  const scotusEntries66644635 = () =>
+    structuredClone({
+      count:
+        'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/?count=on&docket=66644635',
+      next: null,
+      previous: null,
+      results: [
+        {
+          resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/656112/',
+          id: 656112,
+          docket: 'https://www.courtlistener.com/api/rest/v4/dockets/66644635/',
+          scotus_documents: [],
+          entry_number: null,
+          description: 'Petition for a writ of certiorari filed. (Response due September 11, 2017)',
+          date_filed: '2017-08-09',
+          sequence_number: '2017-08-09.001',
+        },
+        {
+          resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/656114/',
+          id: 656114,
+          docket: 'https://www.courtlistener.com/api/rest/v4/dockets/66644635/',
+          scotus_documents: [],
+          entry_number: null,
+          description:
+            'Waiver of right of respondents Rite Aid Corporation, et al. to respond filed.',
+          date_filed: '2017-08-16',
+          sequence_number: '2017-08-16.001',
+        },
+        {
+          resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/656116/',
+          id: 656116,
+          docket: 'https://www.courtlistener.com/api/rest/v4/dockets/66644635/',
+          scotus_documents: [],
+          entry_number: null,
+          description: 'DISTRIBUTED for Conference of 10/13/2017.',
+          date_filed: '2017-09-27',
+          sequence_number: '2017-09-27.001',
+        },
+        {
+          resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/656118/',
+          id: 656118,
+          docket: 'https://www.courtlistener.com/api/rest/v4/dockets/66644635/',
+          scotus_documents: [],
+          entry_number: null,
+          description: 'Petition DENIED.',
+          date_filed: '2017-10-16',
+          sequence_number: '2017-10-16.001',
+        },
+      ],
+    });
+
+  const scotusDocket72483612 = () =>
+    structuredClone({
+      resource_uri: 'https://www.courtlistener.com/api/rest/v4/dockets/72483612/',
+      id: 72483612,
+      court: 'https://www.courtlistener.com/api/rest/v4/courts/scotus/',
+      court_id: 'scotus',
+      clusters: ['https://www.courtlistener.com/api/rest/v4/clusters/11178141/'],
+      audio_files: [],
+      assigned_to: null,
+      referred_to: null,
+      appeal_from_str: 'United States Court of Appeals for the Federal Circuit',
+      assigned_to_str: '',
+      referred_to_str: '',
+      date_argued: null,
+      date_filed: '2025-05-02',
+      date_terminated: null,
+      date_last_filing: null,
+      case_name: 'Purdue Pharma L.P., et al., Petitioners v. Accord Healthcare, Inc.',
+      case_name_full: 'Purdue Pharma L.P., Et Al., Petitioners, v. Accord Healthcare, Inc',
+      docket_number: '24-1132',
+      pacer_case_id: '',
+      cause: '',
+      nature_of_suit: '',
+      jury_demand: '',
+      jurisdiction_type: '',
+    });
+
+  const scotusEntries72483612Asc = () =>
+    structuredClone({
+      count: 6,
+      next: null,
+      previous: null,
+      results: [
+        {
+          resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/879169/',
+          id: 879169,
+          docket: 'https://www.courtlistener.com/api/rest/v4/dockets/72483612/',
+          scotus_documents: [
+            {
+              resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-documents/292010/',
+              id: 292010,
+              absolute_url:
+                '/docket/72483612/351584/1/purdue-pharma-lp-et-al-petitioners-v-accord-healthcare-inc/',
+              is_available: true,
+              page_count: 47,
+              filepath_local:
+                'recap/gov.uscourts.scotus.72483612/gov.uscourts.scotus.72483612.2025-03-10.351584.1.pdf',
+              description: 'Main Document',
+              document_number: 351584,
+              attachment_number: 1,
+            },
+            {
+              resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-documents/292011/',
+              id: 292011,
+              absolute_url:
+                '/docket/72483612/351584/2/purdue-pharma-lp-et-al-petitioners-v-accord-healthcare-inc/',
+              is_available: false,
+              page_count: null,
+              filepath_local: null,
+              description: 'Proof of Service',
+              document_number: 351584,
+              attachment_number: null,
+            },
+          ],
+          entry_number: 351584,
+          description:
+            'Application (24A879) to extend the time to file a petition for a writ of certiorari from March 30, 2025 to April 30, 2025, submitted to The Chief Justice.',
+          date_filed: '2025-03-10',
+          sequence_number: '2025-03-10.001',
+        },
+        {
+          resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/879170/',
+          id: 879170,
+          docket: 'https://www.courtlistener.com/api/rest/v4/dockets/72483612/',
+          scotus_documents: [],
+          entry_number: null,
+          description:
+            'Application (24A879) granted by The Chief Justice extending the time to file until April 30, 2025.',
+          date_filed: '2025-03-13',
+          sequence_number: '2025-03-13.001',
+        },
+        {
+          resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/879174/',
+          id: 879174,
+          docket: 'https://www.courtlistener.com/api/rest/v4/dockets/72483612/',
+          scotus_documents: [
+            {
+              resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-documents/292018/',
+              id: 292018,
+              absolute_url:
+                '/docket/72483612/363400/1/purdue-pharma-lp-et-al-petitioners-v-accord-healthcare-inc/',
+              is_available: true,
+              page_count: 17,
+              filepath_local:
+                'recap/gov.uscourts.scotus.72483612/gov.uscourts.scotus.72483612.2025-06-17.363400.1.pdf',
+              description: 'Main Document',
+              document_number: 363400,
+              attachment_number: 1,
+            },
+            {
+              resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-documents/292019/',
+              id: 292019,
+              absolute_url:
+                '/docket/72483612/363400/2/purdue-pharma-lp-et-al-petitioners-v-accord-healthcare-inc/',
+              is_available: true,
+              page_count: 2,
+              filepath_local:
+                'recap/gov.uscourts.scotus.72483612/gov.uscourts.scotus.72483612.2025-06-17.363400.2.pdf',
+              description: 'Proof of Service',
+              document_number: 363400,
+              attachment_number: 2,
+            },
+          ],
+          entry_number: 363400,
+          description: 'Reply of petitioners Purdue Pharma L.P., et al. filed.  (Distributed)',
+          date_filed: '2025-06-17',
+          sequence_number: '2025-06-17.002',
+        },
+      ],
+    });
+
+  const scotusDoc292018LargeText = `No. 24-1132\nIn the Supreme Court of the United States\nREPLY BRIEF FOR PETITIONERS\n${'Objective indicia of non-obviousness under 35 U.S.C. § 103. '.repeat(480)}`;
+
+  const scotusDocument292018 = () =>
+    structuredClone({
+      resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-documents/292018/',
+      id: 292018,
+      absolute_url:
+        '/docket/72483612/363400/1/purdue-pharma-lp-et-al-petitioners-v-accord-healthcare-inc/',
+      is_available: true,
+      page_count: 17,
+      filepath_local:
+        'recap/gov.uscourts.scotus.72483612/gov.uscourts.scotus.72483612.2025-06-17.363400.1.pdf',
+      plain_text: scotusDoc292018LargeText,
+      description: 'Main Document',
+      document_number: 363400,
+      attachment_number: 1,
+      docket_entry: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/879174/',
+    });
+
+  const scotusDocument292019 = () =>
+    structuredClone({
+      resource_uri: 'https://www.courtlistener.com/api/rest/v4/scotus-documents/292019/',
+      id: 292019,
+      absolute_url:
+        '/docket/72483612/363400/2/purdue-pharma-lp-et-al-petitioners-v-accord-healthcare-inc/',
+      is_available: true,
+      page_count: 2,
+      filepath_local:
+        'recap/gov.uscourts.scotus.72483612/gov.uscourts.scotus.72483612.2025-06-17.363400.2.pdf',
+      plain_text: 'CERTIFICATE OF SERVICE\nServed June 17, 2025.',
+      description: 'Proof of Service',
+      document_number: 363400,
+      attachment_number: 2,
+      docket_entry: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/879174/',
+    });
+
+  it('routes SCOTUS docket 66644635 to /scotus-docket-entries/ with null entry_number and URL count', async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        requestedUrls.push(input);
+        const url = new URL(input);
+        if (url.pathname.endsWith('/dockets/66644635/')) {
+          return Response.json(scotusDocket66644635());
+        }
+        if (url.pathname.endsWith('/scotus-docket-entries/')) {
+          return Response.json(scotusEntries66644635());
+        }
+        throw new Error(`Unexpected endpoint for SCOTUS docket: ${url.pathname}`);
+      }),
+    );
+
+    initCourtListenerService(makeMockConfig(), makeMockStorage());
+    const result = await runToolContract(getDocketTool, { docket_id: 66644635 });
+    expect(result.isError).not.toBe(true);
+    expect(requestedUrls).toHaveLength(2);
+    const entryUrl = new URL(requestedUrls[1]!);
+    expect(entryUrl.pathname).toMatch(/\/scotus-docket-entries\/$/);
+    expect(entryUrl.searchParams.get('docket')).toBe('66644635');
+    expect(entryUrl.searchParams.get('page')).toBe('1');
+    expect(entryUrl.searchParams.get('order_by')).toBe('id,date_created');
+    expect(requestedUrls.every((u) => !u.includes('/docket-entries/'))).toBe(true);
+
+    expect(result.structuredContent).toMatchObject({
+      docket_id: 66644635,
+      court_id: 'scotus',
+      entries_source: 'scotus',
+      total_entries: null,
+      entries: expect.arrayContaining([
+        expect.objectContaining({
+          id: 656112,
+          entry_number: null,
+          documents: [],
+        }),
+      ]),
+    });
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain('**Entries source:** scotus');
+    expect(text).toContain('**Total entries:** unknown');
+    expect(text).toContain('Petition DENIED.');
+  });
+
+  it('normalizes SCOTUS docket 72483612 entries, documents, composite ordering, date bounds, and unavailable label', async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        requestedUrls.push(input);
+        const url = new URL(input);
+        if (url.pathname.endsWith('/dockets/72483612/')) {
+          return Response.json(scotusDocket72483612());
+        }
+        if (url.pathname.endsWith('/scotus-docket-entries/')) {
+          const payload = scotusEntries72483612Asc();
+          if (url.searchParams.get('order_by') === '-id,-date_created') {
+            payload.results.reverse();
+          }
+          return Response.json(payload);
+        }
+        throw new Error(`Unexpected endpoint: ${url.pathname}`);
+      }),
+    );
+
+    initCourtListenerService(makeMockConfig(), makeMockStorage());
+    const asc = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      entries_page: 1,
+      entries_filed_from: '2025-03-01',
+      entries_filed_to: '2025-06-30',
+    });
+    expect(asc.isError).not.toBe(true);
+    const ascUrl = new URL(requestedUrls[1]!);
+    expect(ascUrl.searchParams.get('order_by')).toBe('id,date_created');
+    expect(ascUrl.searchParams.get('date_filed__gte')).toBe('2025-03-01');
+    expect(ascUrl.searchParams.get('date_filed__lte')).toBe('2025-06-30');
+    expect(asc.structuredContent).toMatchObject({
+      entries_source: 'scotus',
+      total_entries: 6,
+      entries: [
+        {
+          id: 879169,
+          entry_number: 351584,
+          documents: [
+            {
+              id: 292010,
+              uid: 'scotus_292010',
+              document_number: '351584',
+              attachment_number: 1,
+              is_available: true,
+              filepath_local:
+                'https://storage.courtlistener.com/recap/gov.uscourts.scotus.72483612/gov.uscourts.scotus.72483612.2025-03-10.351584.1.pdf',
+            },
+            {
+              id: 292011,
+              uid: 'scotus_292011',
+              document_number: '351584',
+              attachment_number: null,
+              is_available: false,
+              filepath_local: null,
+            },
+          ],
+        },
+        { id: 879170, entry_number: null, documents: [] },
+        { id: 879174, entry_number: 363400 },
+      ],
+    });
+    const ascText = (asc.content[0] as { text: string }).text;
+    expect(ascText).toContain('scotus_292010');
+    expect(ascText).toContain('[unavailable]');
+    expect(ascText).not.toContain('[requires PACER]');
+
+    const newest = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      entries_order: 'newest_first',
+    });
+    expect(newest.isError).not.toBe(true);
+    const newestUrl = new URL(requestedUrls[3]!);
+    expect(newestUrl.searchParams.get('order_by')).toBe('-id,-date_created');
+    const newestParsed = getDocketTool.output.parse(newest.structuredContent);
+    expect(newestParsed.entries?.[0]?.id).toBe(879174);
+  });
+
+  it('handles empty SCOTUS entries pages and page-100 cap overflow', async () => {
+    let entriesPayload: Record<string, unknown> = { count: 0, next: null, results: [] };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = new URL(input);
+        if (url.pathname.endsWith('/dockets/72483612/')) {
+          return Response.json(scotusDocket72483612());
+        }
+        if (url.pathname.endsWith('/scotus-docket-entries/')) {
+          return Response.json(entriesPayload);
+        }
+        throw new Error(`Unexpected endpoint: ${url.pathname}`);
+      }),
+    );
+
+    initCourtListenerService(makeMockConfig(), makeMockStorage());
+    const empty = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      entries_filed_from: '2026-01-01',
+      entries_filed_to: '2026-01-02',
+    });
+    expect(empty.isError).not.toBe(true);
+    expect(empty.structuredContent).toMatchObject({
+      entries_source: 'scotus',
+      total_entries: 0,
+      next_cursor: null,
+      entries: [],
+    });
+
+    // Page 100 cap with numeric count suppresses next_cursor and reports exact remaining entries.
+    entriesPayload = {
+      count: 2045,
+      next: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/?docket=72483612&page=101',
+      results: [scotusEntries72483612Asc().results[0]],
+    };
+    const cappedNumeric = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      entries_page: 100,
+    });
+    expect(cappedNumeric.structuredContent).toMatchObject({
+      entries_source: 'scotus',
+      next_cursor: null,
+      entries_overflow: { remaining_entries: 45 },
+    });
+
+    // Page 100 cap with URL count keeps remaining_entries null (never guesses).
+    entriesPayload = {
+      count:
+        'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/?count=on&docket=72483612',
+      next: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/?docket=72483612&page=101',
+      results: [scotusEntries72483612Asc().results[0]],
+    };
+    const cappedUnknown = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      entries_page: 100,
+    });
+    expect(cappedUnknown.structuredContent).toMatchObject({
+      entries_source: 'scotus',
+      next_cursor: null,
+      entries_overflow: { remaining_entries: null },
+    });
+  });
+
+  it('maps 404 Invalid page on /scotus-docket-entries/ to entries_page_out_of_range and preserves non-page 404 hints', async () => {
+    let scotusStatusBody: { detail: string } = { detail: 'Invalid page.' };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = new URL(input);
+        if (url.pathname.endsWith('/dockets/72483612/')) {
+          return Response.json(scotusDocket72483612());
+        }
+        if (url.pathname.endsWith('/scotus-docket-entries/')) {
+          return Response.json(scotusStatusBody, { status: 404 });
+        }
+        throw new Error(`Unexpected endpoint: ${url.pathname}`);
+      }),
+    );
+
+    initCourtListenerService(makeMockConfig(), makeMockStorage());
+    for (const detail of ['Invalid page.', 'Invalid page: Deep API pagination is not supported.']) {
+      scotusStatusBody = { detail };
+      const outOfRange = await runToolContract(getDocketTool, {
+        docket_id: 72483612,
+        entries_page: 99,
+      });
+      expect(outOfRange.structuredContent).toMatchObject({
+        error: { data: { reason: 'entries_page_out_of_range' } },
+      });
+      expect(JSON.stringify(outOfRange.content)).toContain('entries_page');
+    }
+
+    scotusStatusBody = { detail: 'Not found.' };
+    const notFoundResp = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      entries_page: 1,
+    });
+    expect(notFoundResp.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'not_found',
+          recovery: { hint: expect.stringContaining('courtlistener_search_dockets') },
+        },
+      },
+    });
+  });
+
+  it('fetches SCOTUS document detail sequentially with 2+N cold and 0 warm requests and reconstructs multi-page plain_text', async () => {
+    const requestedPaths: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = new URL(input);
+        const path = url.pathname.replace('/api/rest/v4', '');
+        requestedPaths.push(path);
+        if (path === '/dockets/72483612/') return Response.json(scotusDocket72483612());
+        if (path === '/scotus-docket-entries/') return Response.json(scotusEntries72483612Asc());
+        if (path === '/scotus-documents/292018/') return Response.json(scotusDocument292018());
+        if (path === '/scotus-documents/292019/') return Response.json(scotusDocument292019());
+        throw new Error(`Unexpected path: ${path}`);
+      }),
+    );
+
+    initCourtListenerService(makeMockConfig(), makeMockStorage());
+    const context = { tenantId: 'scotus-seq-tenant' };
+
+    // 2 + 1 = 3 cold requests for a single oversized SCOTUS document, then 0 requests on warm continuations.
+    const first = await runToolContract(
+      getDocketTool,
+      { docket_id: 72483612, document_ids: [292018] },
+      { context },
+    );
+    expect(first.isError).not.toBe(true);
+    expect(requestedPaths).toEqual([
+      '/dockets/72483612/',
+      '/scotus-docket-entries/',
+      '/scotus-documents/292018/',
+    ]);
+    let parsed = getDocketTool.output.parse(first.structuredContent);
+    expect(parsed.kind).toBe('outline');
+    expect(parsed.entries_source).toBe('scotus');
+    expect((first.content[0] as { text: string }).text).toContain('scotus');
+
+    let reconstructed = '';
+    let seenUid: string | null | undefined;
+    let pages = 0;
+    while (parsed.retrieval?.next_cursor) {
+      requestedPaths.length = 0;
+      const next = await runToolContract(
+        getDocketTool,
+        {
+          docket_id: 72483612,
+          document_ids: [292018],
+          cursor: parsed.retrieval.next_cursor,
+        },
+        { context },
+      );
+      expect(next.isError).not.toBe(true);
+      expect(requestedPaths).toEqual([]);
+      parsed = getDocketTool.output.parse(next.structuredContent);
+      expect(parsed.entries_source).toBe('scotus');
+      if (parsed.selected_documents?.[0]?.uid !== undefined) {
+        seenUid = parsed.selected_documents[0].uid;
+      }
+      for (const chunk of parsed.retrieval?.text_chunks ?? []) {
+        if (chunk.path === '/selected_documents/0/plain_text') reconstructed += chunk.text;
+      }
+      expect(++pages).toBeLessThan(20);
+    }
+    expect(pages).toBeGreaterThanOrEqual(2);
+    expect(seenUid).toBe('scotus_292018');
+    expect(reconstructed).toBe(scotusDoc292018LargeText);
+
+    // 2 + 2 = 4 sequential cold requests for two documents (sorted order), 0 warm.
+    requestedPaths.length = 0;
+    const twoDocs = await runToolContract(
+      getDocketTool,
+      { docket_id: 72483612, document_ids: [292019, 292018] },
+      { context },
+    );
+    expect(twoDocs.isError).not.toBe(true);
+    expect(requestedPaths).toEqual([
+      '/dockets/72483612/',
+      '/scotus-docket-entries/',
+      '/scotus-documents/292018/',
+      '/scotus-documents/292019/',
+    ]);
+  });
+
+  it('validates SCOTUS page membership and entry/detail ownership before and after /scotus-documents/ fetches', async () => {
+    const requestedPaths: string[] = [];
+    let entryDocketOverride: string | null | undefined =
+      'https://www.courtlistener.com/api/rest/v4/dockets/72483612/';
+    let detailEntryOverride: string | null | undefined =
+      'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/879174/';
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const path = new URL(input).pathname.replace('/api/rest/v4', '');
+        requestedPaths.push(path);
+        if (path === '/dockets/72483612/') return Response.json(scotusDocket72483612());
+        if (path === '/scotus-docket-entries/') {
+          const payload = scotusEntries72483612Asc();
+          (payload.results[2] as { docket?: string | null | undefined }).docket =
+            entryDocketOverride;
+          return Response.json(payload);
+        }
+        if (path === '/scotus-documents/292018/') {
+          const doc = scotusDocument292018();
+          (doc as { docket_entry?: string | null | undefined }).docket_entry = detailEntryOverride;
+          return Response.json(doc);
+        }
+        throw new Error(`Unexpected path: ${path}`);
+      }),
+    );
+
+    initCourtListenerService(makeMockConfig(), makeMockStorage());
+
+    // 1. Absent ID rejects with document_not_on_page BEFORE any /scotus-documents/ request.
+    requestedPaths.length = 0;
+    const absent = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      document_ids: [292018, 999999],
+    });
+    expect(absent.structuredContent).toMatchObject({
+      error: { data: { reason: 'document_not_on_page' } },
+    });
+    expect(requestedPaths).toEqual(['/dockets/72483612/', '/scotus-docket-entries/']);
+
+    // 2. Unverified entry docket URI rejects BEFORE any /scotus-documents/ request.
+    for (entryDocketOverride of [
+      'https://www.courtlistener.com/api/rest/v4/dockets/999999/',
+      null,
+      undefined,
+    ]) {
+      requestedPaths.length = 0;
+      const badEntryOwner = await runToolContract(getDocketTool, {
+        docket_id: 72483612,
+        document_ids: [292018],
+      });
+      expect(badEntryOwner.structuredContent).toMatchObject({
+        error: { data: { reason: 'document_ownership_unverified' } },
+      });
+      expect(requestedPaths).toEqual(['/dockets/72483612/', '/scotus-docket-entries/']);
+    }
+    entryDocketOverride = 'https://www.courtlistener.com/api/rest/v4/dockets/72483612/';
+
+    // 3. Mismatched, missing, or wrong-collection docket_entry on /scotus-documents/{id}/ rejects.
+    for (detailEntryOverride of [
+      'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/879169/',
+      'https://www.courtlistener.com/api/rest/v4/docket-entries/879174/',
+      null,
+      undefined,
+    ]) {
+      requestedPaths.length = 0;
+      const badDetailOwner = await runToolContract(getDocketTool, {
+        docket_id: 72483612,
+        document_ids: [292018],
+      });
+      expect(badDetailOwner.structuredContent).toMatchObject({
+        error: { data: { reason: 'document_ownership_unverified' } },
+      });
+      expect(requestedPaths).toEqual([
+        '/dockets/72483612/',
+        '/scotus-docket-entries/',
+        '/scotus-documents/292018/',
+      ]);
+    }
+  });
+
+  it('propagates /scotus-documents/ 404/403/429/503/network/null-id failures and caller abort cleanly', async () => {
+    const requestedPaths: string[] = [];
+    let detailResponder: (path: string) => Promise<Response> | Response = () =>
+      Response.json({ detail: 'Not found.' }, { status: 404 });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const path = new URL(input).pathname.replace('/api/rest/v4', '');
+        requestedPaths.push(path);
+        if (path === '/dockets/72483612/') return Response.json(scotusDocket72483612());
+        if (path === '/scotus-docket-entries/') return Response.json(scotusEntries72483612Asc());
+        if (path.startsWith('/scotus-documents/')) return detailResponder(path);
+        throw new Error(`Unexpected path: ${path}`);
+      }),
+    );
+
+    initCourtListenerService(makeMockConfig(), makeMockStorage());
+
+    // 404 -> not_found with SCOTUS document recovery hint.
+    const notFound404 = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      document_ids: [292018],
+    });
+    expect(notFound404.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'not_found',
+          recovery: { hint: expect.stringContaining('courtlistener_get_docket') },
+        },
+      },
+    });
+
+    // 200 with null id -> not_found with SCOTUS document recovery hint.
+    detailResponder = () => Response.json({ id: null });
+    const nullBody = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      document_ids: [292018],
+    });
+    expect(nullBody.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'not_found',
+          recovery: { hint: expect.stringContaining('courtlistener_get_docket') },
+        },
+      },
+    });
+
+    // 403 -> propagates HTTP error without caching.
+    detailResponder = () => Response.json({ detail: 'Forbidden' }, { status: 403 });
+    const forbidden = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      document_ids: [292018],
+    });
+    expect(forbidden.isError).toBe(true);
+
+    // 429 -> rate_limited with numeric retryAfter; reset pacer afterward so later sub-cases don't wait out the 42s gate.
+    detailResponder = () =>
+      Response.json({ detail: 'Throttled' }, { status: 429, headers: { 'retry-after': '42' } });
+    const throttled = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      document_ids: [292018],
+    });
+    expect(throttled.structuredContent).toMatchObject({
+      error: { data: { reason: 'rate_limited', retryAfter: 42 } },
+    });
+    initCourtListenerService(makeMockConfig(), makeMockStorage());
+
+    // 503 -> propagates failure.
+    detailResponder = () => Response.json({ detail: 'Unavailable' }, { status: 503 });
+    const unavailable = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      document_ids: [292018],
+    });
+    expect(unavailable.isError).toBe(true);
+
+    // Network error -> propagates failure.
+    detailResponder = () => {
+      throw new TypeError('network down');
+    };
+    const netErr = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      document_ids: [292018],
+    });
+    expect(netErr.isError).toBe(true);
+
+    // Caller abort during first detail fetch stops before second document is requested.
+    const controller = new AbortController();
+    requestedPaths.length = 0;
+    detailResponder = (path) => {
+      if (path === '/scotus-documents/292018/') {
+        controller.abort(new DOMException('stop', 'AbortError'));
+        return Response.json(scotusDocument292018());
+      }
+      throw new Error(`Should not have fetched ${path} after abort`);
+    };
+    const { JsonRpcErrorCode } = await import('@cyanheads/mcp-ts-core/errors');
+    const aborted = await runToolContract(
+      getDocketTool,
+      { docket_id: 72483612, document_ids: [292018, 292019] },
+      { context: { signal: controller.signal } },
+    );
+    expect(aborted.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(requestedPaths).toEqual([
+      '/dockets/72483612/',
+      '/scotus-docket-entries/',
+      '/scotus-documents/292018/',
+    ]);
+  });
+
+  it('enforces strict namespace isolation between PACER and SCOTUS dockets', async () => {
+    const requestedPaths: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const path = new URL(input).pathname.replace('/api/rest/v4', '');
+        requestedPaths.push(path);
+        if (path === '/dockets/5578727/') {
+          return Response.json({ id: 5578727, court_id: 'cand', case_name: 'PACER Case' });
+        }
+        if (path === '/docket-entries/') {
+          return Response.json({
+            count: 1,
+            next: null,
+            results: [
+              {
+                id: 50001,
+                docket: 'https://www.courtlistener.com/api/rest/v4/dockets/5578727/',
+                entry_number: 1,
+                date_filed: '2024-01-01',
+                description: 'Complaint',
+                // No plain_text on PACER doc — must NEVER fall back to /scotus-documents/.
+                recap_documents: [
+                  {
+                    id: 90001,
+                    document_number: '1',
+                    attachment_number: null,
+                    description: 'Complaint',
+                    is_available: true,
+                    page_count: 5,
+                    filepath_local: null,
+                  },
+                ],
+                // Even if an unexpected scotus_documents field appeared, PACER ignores it.
+                scotus_documents: [
+                  {
+                    id: 292018,
+                    document_number: 363400,
+                    attachment_number: 1,
+                    description: 'Wrong namespace',
+                    is_available: true,
+                    page_count: 1,
+                    filepath_local: null,
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected path: ${path}`);
+      }),
+    );
+
+    initCourtListenerService(makeMockConfig(), makeMockStorage());
+    const pacerSelected = await runToolContract(getDocketTool, {
+      docket_id: 5578727,
+      document_ids: [90001],
+    });
+    expect(pacerSelected.isError).not.toBe(true);
+    expect(requestedPaths).toEqual(['/dockets/5578727/', '/docket-entries/']);
+    expect(pacerSelected.structuredContent).toMatchObject({
+      entries_source: 'pacer',
+      selected_documents: [{ id: 90001, uid: null, text_status: 'not_extracted' }],
+    });
+
+    // Trying to select a doc only present in scotus_documents on a PACER docket fails as document_not_on_page.
+    requestedPaths.length = 0;
+    const crossNamespace = await runToolContract(getDocketTool, {
+      docket_id: 5578727,
+      document_ids: [292018],
+    });
+    expect(crossNamespace.structuredContent).toMatchObject({
+      error: { data: { reason: 'document_not_on_page' } },
+    });
+    expect(requestedPaths).toEqual(['/dockets/5578727/', '/docket-entries/']);
+  });
+
+  it('gives a Supreme Court recovery hint (not RECAP) on a generic /scotus-docket-entries/ 404', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const path = new URL(String(input)).pathname.replace('/api/rest/v4', '');
+        if (path === '/dockets/66644635/') {
+          return Response.json({
+            id: 66644635,
+            case_name: 'Stevens v. Rite Aid',
+            case_name_full: '',
+            court: 'https://www.courtlistener.com/api/rest/v4/courts/scotus/',
+            court_id: 'scotus',
+            date_filed: '2017-08-11',
+            date_terminated: null,
+            docket_number: '17-227',
+            pacer_case_id: '',
+            assigned_to_str: null,
+            cause: '',
+            jury_demand: '',
+            jurisdiction_type: '',
+          });
+        }
+        if (path === '/scotus-docket-entries/') {
+          return new Response(JSON.stringify({ detail: 'Not found.' }), {
+            status: 404,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected path: ${path}`);
+      }),
+    );
+
+    initCourtListenerService(makeMockConfig(), makeMockStorage());
+    const res = await runToolContract(getDocketTool, { docket_id: 66644635 });
+    expect(res.isError).toBe(true);
+    expect(res.structuredContent).toMatchObject({
+      error: { data: { reason: 'not_found' } },
+    });
+    const hint = (res.structuredContent as { error?: { data?: { recovery?: { hint?: string } } } })
+      .error?.data?.recovery?.hint;
+    expect(hint).toContain('Supreme Court');
+    expect(hint).not.toContain('RECAP');
   });
 });

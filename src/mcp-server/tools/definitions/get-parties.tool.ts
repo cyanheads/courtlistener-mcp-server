@@ -20,6 +20,7 @@ export const getPartiesTool = tool('courtlistener_get_parties', {
     'Costs one party request plus up to five attorney roster requests. A later roster page blocked by the local request budget returns fetched detail with capped resolution, unresolved IDs, and the remaining roster cursor. ' +
     'Obtain docket IDs from courtlistener_search_dockets or courtlistener_get_docket.',
   annotations: { readOnlyHint: true, idempotentHint: true },
+  inputAliases: { limit: 'page_size' },
 
   input: z.object({
     docket_id: z

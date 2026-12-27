@@ -137,6 +137,7 @@ describe('searchOpinionsTool', () => {
 
   it.each([
     { q: ' ', reason: 'empty_query' },
+    { reason: 'empty_query' },
     { q: 'test', filed_after: '2020-02-31', reason: 'invalid_date' },
   ])(
     'renders the declared $reason recovery on both error surfaces',
@@ -324,6 +325,67 @@ describe('searchOpinionsTool', () => {
         expect.objectContaining({ q: 'qualified immunity' }),
         ctx,
       );
+    });
+
+    it('rejects explicit empty q even when filters are provided (#39/#111)', async () => {
+      mockSvc.searchOpinions = vi.fn();
+      const ctx = createMockContext({ errors: searchOpinionsTool.errors });
+      const input = searchOpinionsTool.input.parse({ q: '', court: 'scotus' });
+      await expect(searchOpinionsTool.handler(input, ctx)).rejects.toMatchObject({
+        data: { reason: 'empty_query' },
+      });
+      expect(mockSvc.searchOpinions).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('filter-only search without q (#111)', () => {
+    it('synthesizes q="*" and echoes effectiveQuery="*" when q is omitted with a filter', async () => {
+      mockSvc.searchOpinions = vi.fn().mockResolvedValue(baseResult);
+      const ctx = createMockContext({ errors: searchOpinionsTool.errors });
+      const input = searchOpinionsTool.input.parse({ court: 'scotus', status: 'Published' });
+      const result = await searchOpinionsTool.handler(input, ctx);
+
+      expect(result.results).toHaveLength(2);
+      expect(mockSvc.searchOpinions).toHaveBeenCalledWith(
+        expect.objectContaining({ q: '*', court: 'scotus', status: 'Published' }),
+        ctx,
+      );
+      const enrichment = getEnrichment(ctx);
+      expect(enrichment.effectiveQuery).toBe('*');
+      expect(enrichment.notice).toBeUndefined();
+    });
+
+    it('formats empty filter-only notice without undefined or "*"', async () => {
+      mockSvc.searchOpinions = vi
+        .fn()
+        .mockResolvedValue({ total: 0, results: [], nextCursor: null });
+      const ctx = createMockContext({ errors: searchOpinionsTool.errors });
+      const input = searchOpinionsTool.input.parse({
+        court: 'SCOTUS',
+        filed_after: '2025-01-01',
+        status: 'Unpublished',
+      });
+      await searchOpinionsTool.handler(input, ctx);
+
+      const enrichment = getEnrichment(ctx);
+      expect(enrichment.effectiveQuery).toBe('*');
+      expect(enrichment.notice).toContain('court="scotus"');
+      expect(enrichment.notice).toContain('filed_after=2025-01-01');
+      expect(enrichment.notice).toContain('status=Unpublished');
+      expect(enrichment.notice).not.toContain('undefined');
+      expect(enrichment.notice).not.toContain('*');
+    });
+
+    it('rejects omitted q when only delimiter-only court or non-filters are supplied', async () => {
+      mockSvc.searchOpinions = vi.fn();
+      for (const raw of [{}, { court: ',,,' }, { order_by: 'citeCount desc', page_size: 10 }]) {
+        const ctx = createMockContext({ errors: searchOpinionsTool.errors });
+        const input = searchOpinionsTool.input.parse(raw);
+        await expect(searchOpinionsTool.handler(input, ctx)).rejects.toMatchObject({
+          data: { reason: 'empty_query' },
+        });
+      }
+      expect(mockSvc.searchOpinions).not.toHaveBeenCalled();
     });
   });
 

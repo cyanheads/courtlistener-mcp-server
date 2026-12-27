@@ -2,7 +2,8 @@
  * @fileoverview Positive page-size request boundaries.
  * @module tests/tools/bounded-pages
  */
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import type { AnyToolDefinition } from '@cyanheads/mcp-ts-core/tools';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getCitationsTool } from '@/mcp-server/tools/definitions/get-citations.tool.js';
 import { getDocketTool } from '@/mcp-server/tools/definitions/get-docket.tool.js';
@@ -185,5 +186,208 @@ describe('bounded page requests', () => {
     expect(JSON.stringify(getDocketTool.format!(result))).toContain(
       'requested 100; bounded 50; actual 20',
     );
+  });
+
+  // #113 — accept `limit` as an input alias for `page_size` on all seven
+  // paginated tools declaring `page_size`, while keeping `get_docket`
+  // (`entries_page_size`) outside scope.
+  describe('limit alias for page_size (#113)', () => {
+    const pagedTools: Array<{
+      tool: AnyToolDefinition;
+      base: Record<string, unknown>;
+      serviceMethod:
+        | 'searchOpinions'
+        | 'searchDockets'
+        | 'searchJudges'
+        | 'searchOralArguments'
+        | 'searchFinancialDisclosures'
+        | 'getCitedBy'
+        | 'getParties';
+      bounded: number;
+      keywordSearch: boolean;
+      mockResult: unknown;
+    }> = [
+      {
+        tool: searchOpinionsTool,
+        base: { q: 'Brown' },
+        serviceMethod: 'searchOpinions' as const,
+        bounded: 20,
+        keywordSearch: true,
+        mockResult: { total: 1, results: [{ cluster_id: 1 }], nextCursor: null },
+      },
+      {
+        tool: searchDocketsTool,
+        base: { q: 'Brown' },
+        serviceMethod: 'searchDockets' as const,
+        bounded: 20,
+        keywordSearch: true,
+        mockResult: { total: 1, results: [{ docket_id: 1 }], nextCursor: null },
+      },
+      {
+        tool: searchJudgesTool,
+        base: { q: 'Brown' },
+        serviceMethod: 'searchJudges' as const,
+        bounded: 20,
+        keywordSearch: true,
+        mockResult: { total: 1, results: [{ id: 1 }], nextCursor: null },
+      },
+      {
+        tool: searchOralArgumentsTool,
+        base: { q: 'Brown' },
+        serviceMethod: 'searchOralArguments' as const,
+        bounded: 20,
+        keywordSearch: true,
+        mockResult: { total: 1, results: [{ id: 1 }], nextCursor: null },
+      },
+      {
+        tool: searchFinancialDisclosuresTool,
+        base: {},
+        serviceMethod: 'searchFinancialDisclosures' as const,
+        bounded: 20,
+        keywordSearch: false,
+        mockResult: { total: 1, results: [{ id: 1 }], nextCursor: null },
+      },
+      {
+        tool: getCitationsTool,
+        base: { cluster_id: 1 },
+        serviceMethod: 'getCitedBy' as const,
+        bounded: 20,
+        keywordSearch: false,
+        mockResult: {
+          total: 1,
+          results: [
+            {
+              cluster_id: 2,
+              caseName: 'Test v. Case',
+              court: 'Ninth Circuit',
+              court_id: 'ca9',
+              dateFiled: '2020-01-01',
+              citation: [],
+              citeCount: 0,
+              opinions: [],
+            },
+          ],
+          nextCursor: null,
+        },
+      },
+      {
+        tool: getPartiesTool,
+        base: { docket_id: 1 },
+        serviceMethod: 'getParties' as const,
+        bounded: 10,
+        keywordSearch: false,
+        mockResult: {
+          count: 1,
+          parties: [{ id: 1, name: 'Party', role: null, extra_info: '', attorneys: [] }],
+          next_cursor: null,
+        },
+      },
+    ];
+
+    for (const entry of pagedTools) {
+      it(`${entry.tool.name} maps limit and case-style Limit identically to page_size without changing inputSchema`, async () => {
+        // Wire inputSchema must not expose `limit` (alias stays internal).
+        expect('shape' in entry.tool.input && 'limit' in entry.tool.input.shape).toBe(false);
+
+        for (const aliasKey of ['limit', 'Limit'] as const) {
+          const call = vi.fn().mockResolvedValue(entry.mockResult);
+          vi.spyOn(service, 'getCourtListenerService').mockReturnValue({
+            [entry.serviceMethod]: call,
+          } as unknown as service.CourtListenerService);
+
+          const withPageSize = await runToolContract(entry.tool, {
+            ...entry.base,
+            page_size: 5,
+          });
+          const withAlias = await runToolContract(entry.tool, {
+            ...entry.base,
+            [aliasKey]: 5,
+          });
+
+          expect(withPageSize.isError).not.toBe(true);
+          expect(withAlias.isError).not.toBe(true);
+          expect(withAlias.structuredContent).toEqual(withPageSize.structuredContent);
+          expect(withAlias.content).toEqual(withPageSize.content);
+          expect(call).toHaveBeenCalledTimes(2);
+          // Compare upstream arguments passed to the service (excluding ctx).
+          const stripCtx = (args: unknown[]) =>
+            args.filter((a) => !(a && typeof a === 'object' && 'requestId' in a && 'log' in a));
+          expect(stripCtx(call.mock.calls[1]!)).toEqual(stripCtx(call.mock.calls[0]!));
+          expect(
+            (
+              withAlias.structuredContent as {
+                page_sizing?: { requested: number; bounded: number };
+              }
+            ).page_sizing,
+          ).toMatchObject({ requested: 5, bounded: Math.min(5, entry.bounded) });
+          expect(JSON.stringify(withAlias.content)).toContain('requested 5');
+        }
+      });
+
+      it(`${entry.tool.name} rejects invalid limit values locally before any upstream call`, async () => {
+        const call = vi.fn().mockResolvedValue(entry.mockResult);
+        vi.spyOn(service, 'getCourtListenerService').mockReturnValue({
+          [entry.serviceMethod]: call,
+        } as unknown as service.CourtListenerService);
+
+        for (const bad of [0, -1, 1.5]) {
+          const res = await runToolContract(entry.tool, { ...entry.base, limit: bad });
+          expect(res.isError).toBe(true);
+          expect(res.structuredContent).toMatchObject({ error: { code: -32602 } });
+          expect(JSON.stringify(res.content)).toContain('Validated limit as page_size.');
+        }
+        expect(call).not.toHaveBeenCalled();
+      });
+
+      it(`${entry.tool.name} rejects competing limit and page_size with an alias recovery hint`, async () => {
+        const call = vi.fn().mockResolvedValue(entry.mockResult);
+        vi.spyOn(service, 'getCourtListenerService').mockReturnValue({
+          [entry.serviceMethod]: call,
+        } as unknown as service.CourtListenerService);
+
+        const res = await runToolContract(entry.tool, {
+          ...entry.base,
+          page_size: 10,
+          limit: 5,
+        });
+        expect(res.isError).toBe(true);
+        expect(res.structuredContent).toMatchObject({ error: { code: -32602 } });
+        const text = JSON.stringify(res.content);
+        expect(text).toContain('limit is an alias of page_size; send one of them, not both.');
+        expect(call).not.toHaveBeenCalled();
+      });
+    }
+
+    for (const entry of pagedTools.filter((t) => t.keywordSearch)) {
+      it(`${entry.tool.name} accepts combined query + limit aliases in one call`, async () => {
+        const call = vi.fn().mockResolvedValue(entry.mockResult);
+        vi.spyOn(service, 'getCourtListenerService').mockReturnValue({
+          [entry.serviceMethod]: call,
+        } as unknown as service.CourtListenerService);
+
+        const res = await runToolContract(entry.tool, { query: 'security clearance', limit: 5 });
+        expect(res.isError).not.toBe(true);
+        expect(call).toHaveBeenCalledWith(
+          expect.objectContaining({ q: 'security clearance', page_size: 5 }),
+          expect.anything(),
+        );
+      });
+    }
+
+    it('keeps courtlistener_get_docket rejecting limit (entries_page_size is outside scope)', async () => {
+      const call = vi.fn();
+      vi.spyOn(service, 'getCourtListenerService').mockReturnValue({
+        getDocket: call,
+      } as unknown as service.CourtListenerService);
+
+      const res = await runToolContract(getDocketTool as AnyToolDefinition, {
+        docket_id: 1,
+        limit: 5,
+      });
+      expect(res.isError).toBe(true);
+      expect(res.structuredContent).toMatchObject({ error: { code: -32602 } });
+      expect(JSON.stringify(res.content)).toContain('Unrecognized key');
+      expect(call).not.toHaveBeenCalled();
+    });
   });
 });

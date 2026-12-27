@@ -43,6 +43,30 @@ it('returns snapshot IDs when CourtListener throttles the live page', async () =
   expect(JSON.stringify(result.structuredContent)).not.toContain('totalCount');
 });
 
+it('preserves numeric retry_after_seconds including 0 and HTTP-date headers on 429 and 503 fallbacks (#107)', async () => {
+  vi.useFakeTimers({ now: new Date('2026-12-27T12:00:00.000Z') });
+  vi.stubGlobal('fetch', async () =>
+    Response.json({ detail: 'Unavailable' }, { status: 503, headers: { 'retry-after': '0' } }),
+  );
+  const zeroPending = runToolContract(lookupCourtsTool, { jurisdiction: 'F' });
+  await vi.runAllTimersAsync();
+  const zeroResult = await zeroPending;
+  expect(zeroResult.structuredContent).toMatchObject({
+    live_records: { status: 'unavailable', reason: 'service_unavailable', retry_after_seconds: 0 },
+  });
+  expect(JSON.stringify(zeroResult.content)).toContain('Retry after 0 seconds.');
+
+  const futureDate = new Date('2026-12-27T12:02:00.000Z').toUTCString();
+  vi.stubGlobal('fetch', async () =>
+    Response.json({ detail: 'Throttled' }, { status: 429, headers: { 'retry-after': futureDate } }),
+  );
+  const dateResult = await runToolContract(lookupCourtsTool, { jurisdiction: 'F' });
+  expect(dateResult.structuredContent).toMatchObject({
+    live_records: { status: 'unavailable', reason: 'rate_limited', retry_after_seconds: 120 },
+  });
+  expect(JSON.stringify(dateResult.content)).toContain('Retry after 120 seconds.');
+});
+
 it('returns the snapshot after upstream outage retries are exhausted', async () => {
   vi.useFakeTimers();
   const fetch = vi.fn(async () => Response.json({ detail: 'Unavailable' }, { status: 503 }));

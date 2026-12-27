@@ -26,6 +26,7 @@ export const getCitationsTool = tool('courtlistener_get_citations', {
   description:
     'Retrieve the citation network for an opinion cluster. "cited_by" lists opinions that cite this cluster; "citing" lists opinions it cites. Result rows default to Published in both directions; select statuses to expand or narrow the search. The free tier supports shallow traversal and deep multi-hop analysis can exhaust the request budget.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: false },
+  inputAliases: { limit: 'page_size' },
 
   input: z.object({
     cluster_id: z

@@ -45,8 +45,8 @@ function ok(body = EMPTY_PAGE) {
   return { text: async () => body } as unknown as Response;
 }
 
-/** The 429 shape `fetchWithTimeout` throws, with the header CourtListener sends. */
-function upstream429(retryAfter: string) {
+/** The 429 shape `fetchWithTimeout` throws, with parsed numeric whole seconds. */
+function upstream429(retryAfter: number) {
   return new McpError(JsonRpcErrorCode.RateLimited, 'Fetch failed. Status: 429', {
     status: 429,
     retryAfter,
@@ -105,7 +105,7 @@ describe('request pacing (#69)', () => {
 
     expect(err).toBeInstanceOf(McpError);
     expect(err.code).toBe(JsonRpcErrorCode.RateLimited);
-    expect(err.data).toMatchObject({ reason: 'rate_limited', retryable: false, retryAfter: '60' });
+    expect(err.data).toMatchObject({ reason: 'rate_limited', retryable: false, retryAfter: 60 });
     expect(err.message).toContain('this request was not sent');
     // The shed is published under the declared reason, so it carries the declared hint.
     expect((err.data as { recovery?: { hint?: string } }).recovery?.hint).toContain(
@@ -121,7 +121,7 @@ describe('request pacing (#69)', () => {
     const ctx = createMockContext();
 
     // The window is wide open here — the cooldown gate is the only thing that can hold a caller.
-    vi.mocked(fetchWithTimeout).mockRejectedValueOnce(upstream429('20'));
+    vi.mocked(fetchWithTimeout).mockRejectedValueOnce(upstream429(20));
     const gated = svc.searchOpinions({ q: 'a' }, ctx);
     await settle();
     expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
@@ -143,7 +143,7 @@ describe('request pacing (#69)', () => {
     const svc = new CourtListenerService(makeConfig({ rateLimitPerMinute: 10 }), makeStorage());
     const ctx = createMockContext();
 
-    vi.mocked(fetchWithTimeout).mockRejectedValueOnce(upstream429('15'));
+    vi.mocked(fetchWithTimeout).mockRejectedValueOnce(upstream429(15));
     const call = svc.searchOpinions({ q: 'a' }, ctx);
     await settle();
     expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
@@ -154,22 +154,34 @@ describe('request pacing (#69)', () => {
     svc.dispose();
   });
 
+  it('retries a 429 carrying Retry-After: 0 inside the call (#107)', async () => {
+    const svc = new CourtListenerService(makeConfig({ rateLimitPerMinute: 10 }), makeStorage());
+    const ctx = createMockContext();
+
+    vi.mocked(fetchWithTimeout).mockRejectedValueOnce(upstream429(0));
+    const call = svc.searchOpinions({ q: 'a' }, ctx);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(call).resolves.toMatchObject({ total: 0 });
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+    svc.dispose();
+  });
+
   it('fails fast on a reset it cannot wait out, and sheds the callers behind it', async () => {
     const svc = new CourtListenerService(makeConfig({ rateLimitPerMinute: 10 }), makeStorage());
     const ctx = createMockContext();
 
     // An hour-window reset: far past the in-call wait budget.
-    vi.mocked(fetchWithTimeout).mockRejectedValueOnce(upstream429('600'));
+    vi.mocked(fetchWithTimeout).mockRejectedValueOnce(upstream429(600));
     const err = (await svc.searchOpinions({ q: 'a' }, ctx).catch((e) => e)) as McpError;
 
-    expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: '600' });
+    expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: 600 });
     expect(err.message).toContain('Retry-After: 600s');
     expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
 
     // The gate stays shut, capped at 120s, so the next caller is refused without a request
     // and told when the queue reopens — not when CourtListener's own window does.
     const shed = (await svc.searchOpinions({ q: 'b' }, ctx).catch((e) => e)) as McpError;
-    expect(shed.data).toMatchObject({ reason: 'rate_limited', retryAfter: '120' });
+    expect(shed.data).toMatchObject({ reason: 'rate_limited', retryAfter: 120 });
     expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
     svc.dispose();
   });
@@ -197,7 +209,7 @@ describe('request pacing (#69)', () => {
 
     // Both of those came out of the shared 2/min window, so the next call finds it empty.
     const err = (await svc.searchOpinions({ q: 'a' }, ctx).catch((e) => e)) as McpError;
-    expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: '60' });
+    expect(err.data).toMatchObject({ reason: 'rate_limited', retryAfter: 60 });
     expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
     svc.dispose();
   });

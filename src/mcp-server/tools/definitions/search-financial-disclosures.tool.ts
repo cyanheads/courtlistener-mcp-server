@@ -27,6 +27,7 @@ export const searchFinancialDisclosuresTool = tool('courtlistener_search_financi
   description:
     'Search federal judicial financial disclosure filings by judge (person ID from courtlistener_search_judges) and filing year. The year filter applies to the fetched page only; follow the cursor to find matches on later pages. Returns filing metadata, category counts, itemized gifts, and the source PDF link. Use courtlistener_get_financial_disclosure for decoded investment line items.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: false },
+  inputAliases: { limit: 'page_size' },
 
   input: z.object({
     judge_id: z

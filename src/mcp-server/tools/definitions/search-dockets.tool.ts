@@ -5,7 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { courtFilterGuidance } from '@/services/courtlistener/court-names.js';
+import { courtFilterGuidance, normalizeCourtFilter } from '@/services/courtlistener/court-names.js';
 import { getCourtListenerService } from '@/services/courtlistener/courtlistener-service.js';
 import { findInvalidDates, ISO_DATE_HINT } from '@/services/courtlistener/dates.js';
 import {
@@ -16,21 +16,22 @@ import {
 import { toStorageUrl } from '@/services/courtlistener/uri.js';
 
 const COVERAGE_NOTE =
-  'RECAP coverage is partial. Documents with is_available=false require a PACER account or CourtListener RECAP filing — fetching their PDFs is not exposed by this server.';
+  'RECAP and Supreme Court coverage is partial. Unavailable PACER documents (is_available=false with a numeric id) require a PACER account or CourtListener RECAP filing; unavailable non-PACER rows have no stored file — fetching unavailable PDFs is not exposed by this server.';
 
 export const searchDocketsTool = tool('courtlistener_search_dockets', {
   title: 'Search Federal Court Dockets',
   description:
     'Search RECAP federal court dockets by case name, docket number, party, attorney, court, or filing date. Returns docket metadata, indexed roster counts, and up to three sample filings per docket. Select roster names with include or use courtlistener_get_parties for docket-scoped detail. RECAP coverage varies by court and date.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: false },
-  inputAliases: { query: 'q' },
+  inputAliases: { query: 'q', limit: 'page_size' },
 
   input: z.object({
     q: z
       .string()
       .trim()
+      .optional()
       .describe(
-        'Query terms matched against case name, docket number, party names, and attorney names. Use "*" for a filter-only search.',
+        'Query terms matched against case name, docket number, party names, and attorney names. Optional when at least one filter (court, party_name, filed_after, filed_before) is set — omit q or pass "*" for a filter-only search.',
       ),
     court: z
       .string()
@@ -40,9 +41,10 @@ export const searchDocketsTool = tool('courtlistener_search_dockets', {
       ),
     party_name: z
       .string()
+      .trim()
       .optional()
       .describe(
-        'Filter to dockets listing a specific party by name — applied in addition to (AND with) the q query. More precise than including party names in q when the party name is known.',
+        'Filter to dockets listing a specific party by name — can be used without q or combined (AND) with q. More precise than including party names in q when the party name is known.',
       ),
     filed_after: z.string().optional().describe('Earliest case filing date (ISO 8601).'),
     filed_before: z.string().optional().describe('Latest case filing date (ISO 8601).'),
@@ -144,7 +146,18 @@ export const searchDocketsTool = tool('courtlistener_search_dockets', {
               .array(
                 z
                   .object({
-                    id: z.number().describe('Document ID.'),
+                    id: z
+                      .number()
+                      .nullable()
+                      .describe(
+                        'PACER document ID; null for Supreme Court and other non-PACER documents (use uid to distinguish them and courtlistener_get_docket to list selectable entries).',
+                      ),
+                    uid: z
+                      .string()
+                      .nullable()
+                      .describe(
+                        'Source-prefixed non-PACER document identifier (e.g. "scotus_1257911"); null for PACER documents.',
+                      ),
                     description: z.string().describe('Document description or title.'),
                     short_description: z
                       .string()
@@ -158,7 +171,7 @@ export const searchDocketsTool = tool('courtlistener_search_dockets', {
                     document_number: z
                       .number()
                       .nullable()
-                      .describe('PACER document number; null if not assigned.'),
+                      .describe('Document number (PACER or Supreme Court); null if not assigned.'),
                     entry_number: z
                       .number()
                       .nullable()
@@ -175,12 +188,12 @@ export const searchDocketsTool = tool('courtlistener_search_dockets', {
                       .string()
                       .nullable()
                       .describe(
-                        'Fully-qualified RECAP storage URL (https://storage.courtlistener.com/...) for the document; null when no copy is stored.',
+                        'Fully-qualified CourtListener storage URL (https://storage.courtlistener.com/...) for the document; null when no copy is stored.',
                       ),
                     is_available: z
                       .boolean()
                       .describe(
-                        'True if the document is available via RECAP without a PACER account.',
+                        'True if a copy of the document is stored on CourtListener without requiring PACER.',
                       ),
                   })
                   .describe('Sample document entry.'),
@@ -234,8 +247,9 @@ export const searchDocketsTool = tool('courtlistener_search_dockets', {
     {
       reason: 'empty_query',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'q is empty or whitespace-only after trimming — no request is sent.',
-      recovery: 'Supply search terms in q, or use q: "*" for a filter-only search.',
+      when: 'q is empty or whitespace-only after trimming, or q is omitted without any non-empty filter — no request is sent.',
+      recovery:
+        'Supply search terms in q, omit q with a filter, or use q: "*" for a filter-only search.',
     },
     {
       reason: 'invalid_date',
@@ -251,9 +265,23 @@ export const searchDocketsTool = tool('courtlistener_search_dockets', {
     // Guard before the service call: both rejections would otherwise spend one of the
     // free tier's published 125 daily requests (actual limits vary by token tier) on
     // input that cannot return useful data.
-    if (!input.q) {
+    const normalizedCourt = normalizeCourtFilter(input.court);
+    if (input.q !== undefined && !input.q) {
       throw ctx.fail('empty_query', 'The q parameter is empty or whitespace-only.');
     }
+    const hasFilter = Boolean(
+      normalizedCourt ||
+        input.party_name ||
+        input.filed_after?.trim() ||
+        input.filed_before?.trim(),
+    );
+    if (input.q === undefined && !hasFilter) {
+      throw ctx.fail(
+        'empty_query',
+        'Provide search terms in q, or omit q with at least one non-empty filter (court, party_name, filed_after, or filed_before).',
+      );
+    }
+    const effectiveQuery = input.q ?? '*';
 
     const invalidDates = findInvalidDates({
       filed_after: input.filed_after,
@@ -270,9 +298,9 @@ export const searchDocketsTool = tool('courtlistener_search_dockets', {
 
     const data = await svc.searchDockets(
       {
-        q: input.q,
+        q: effectiveQuery,
         court: input.court,
-        party_name: input.party_name,
+        party_name: input.party_name || undefined,
         filed_after: input.filed_after,
         filed_before: input.filed_before,
         page_size: Math.min(input.page_size, 20),
@@ -307,7 +335,8 @@ export const searchDocketsTool = tool('courtlistener_search_dockets', {
       ...(include.has('attorneys') && { attorneys: r.attorney ?? [] }),
       ...(include.has('firms') && { firms: r.firm ?? [] }),
       sample_documents: (r.recap_documents ?? []).slice(0, 3).map((d) => ({
-        id: d.id,
+        id: d.id ?? null,
+        uid: d.uid ?? null,
         description: d.description ?? '',
         short_description: d.short_description ?? null,
         date_filed: d.entry_date_filed ?? '',
@@ -328,13 +357,15 @@ export const searchDocketsTool = tool('courtlistener_search_dockets', {
     ctx.enrich.total(data.total);
     if (results.length === 0) {
       const filters: string[] = [];
-      if (input.court) filters.push(`court="${input.court}"`);
+      if (normalizedCourt) filters.push(`court="${normalizedCourt}"`);
       if (input.party_name) filters.push(`party="${input.party_name}"`);
       if (input.filed_after) filters.push(`filed_after=${input.filed_after}`);
       if (input.filed_before) filters.push(`filed_before=${input.filed_before}`);
       const filterHint = filters.length > 0 ? ` with filters: ${filters.join(', ')}` : '';
+      const target =
+        input.q !== undefined ? `"${input.q}"${filterHint}` : `filters: ${filters.join(', ')}`;
       ctx.enrich.notice(
-        `No dockets matched "${input.q}"${filterHint}. Try broadening filters or revising search terms.${courtFilterGuidance(input.court)}`,
+        `No dockets matched ${target}. Try broadening filters or revising search terms.${courtFilterGuidance(input.court)}`,
       );
     }
 
@@ -397,12 +428,16 @@ export const searchDocketsTool = tool('courtlistener_search_dockets', {
       if (r.sample_documents.length > 0) {
         lines.push('**Sample documents:**');
         for (const d of r.sample_documents) {
-          const avail = d.is_available ? '[available]' : '[requires PACER]';
+          const avail = d.is_available
+            ? '[available]'
+            : r.court_id === 'scotus' || d.id === null
+              ? '[unavailable]'
+              : '[requires PACER]';
           const entry = d.entry_number != null ? ` entry #${d.entry_number}` : '';
           const pages = d.page_count != null ? `, ${d.page_count}pp` : '';
           const type = d.document_type ? ` [${d.document_type}]` : '';
           lines.push(
-            `  - ID ${d.id} #${d.document_number ?? 'N/A'}${entry}: ${d.description} (${d.date_filed})${pages}${type} ${avail}`,
+            `  - ID ${d.id ?? 'null'} | UID ${d.uid ?? 'null'} #${d.document_number ?? 'N/A'}${entry}: ${d.description} (${d.date_filed})${pages}${type} ${avail}`,
           );
           lines.push(`    Short description: ${d.short_description ?? 'null'}`);
           if (d.filepath_local) lines.push(`    ${d.filepath_local}`);

@@ -48,6 +48,8 @@ import type {
   Person,
   PersonPosition,
   PersonSearchResult,
+  ScotusDocketEntry,
+  ScotusDocument,
 } from './types.js';
 import { idFromUri } from './uri.js';
 
@@ -272,16 +274,21 @@ function toDocketId(docket: number | string): number | null {
 const RATE_LIMIT_WINDOWS_NOTE =
   'CourtListener throttles per minute, hour, and day. Check courtlistener.com for membership options.';
 
+/** Normalize an upstream or pacer Retry-After value to finite non-negative seconds. */
+function normalizeRetryAfter(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 /** Message for a 429 CourtListener actually returned. */
-function buildRateLimitMessage(retryAfter: string | null): string {
-  const wait = retryAfter ? ` Retry-After: ${retryAfter}s.` : '';
+function buildRateLimitMessage(retryAfter: number | null): string {
+  const wait = retryAfter !== null ? ` Retry-After: ${retryAfter}s.` : '';
   return `CourtListener rate limit reached.${wait} ${RATE_LIMIT_WINDOWS_NOTE}`;
 }
 
 /**
  * Message for a request the pacer refused a slot to. No upstream quota was spent on this request.
  */
-function buildPacedOutMessage(retryAfter: string): string {
+function buildPacedOutMessage(retryAfter: number): string {
   return `CourtListener rate limit reached — no request slot opened within the wait budget, so this request was not sent. Retry-After: ${retryAfter}s. ${RATE_LIMIT_WINDOWS_NOTE}`;
 }
 
@@ -295,6 +302,10 @@ const RECOVERY_HINTS = {
     'Verify the cluster ID via courtlistener_search_opinions or courtlistener_lookup_citation.',
   docket:
     'Verify the docket ID via courtlistener_search_dockets. The docket may not be in RECAP coverage.',
+  scotusDocket:
+    'Verify the Supreme Court docket ID via courtlistener_search_dockets. The docket may have no Supreme Court entries indexed on CourtListener.',
+  scotusDocument:
+    'Verify the Supreme Court document ID by listing the docket entries via courtlistener_get_docket.',
   parties:
     'Verify the docket ID via courtlistener_search_dockets. Parties data requires RECAP coverage for the docket.',
   person: 'Verify the person ID via courtlistener_search_judges.',
@@ -306,7 +317,9 @@ const RECOVERY_HINTS = {
 function recoveryHintForPath(path: string): string | undefined {
   if (path.includes('/clusters/')) return RECOVERY_HINTS.cluster;
   if (path.includes('/parties/')) return RECOVERY_HINTS.parties;
-  if (path.includes('/dockets/')) return RECOVERY_HINTS.docket;
+  if (path.includes('/dockets/') || path.includes('/docket-entries/')) return RECOVERY_HINTS.docket;
+  if (path.includes('/scotus-docket-entries/')) return RECOVERY_HINTS.scotusDocket;
+  if (path.includes('/scotus-documents/')) return RECOVERY_HINTS.scotusDocument;
   if (path.includes('/people/')) return RECOVERY_HINTS.person;
   if (path.includes('/audio/')) return RECOVERY_HINTS.audio;
   if (path.includes('/financial-disclosures/')) return RECOVERY_HINTS.disclosure;
@@ -341,7 +354,7 @@ function classifyFetchError(
 ): unknown {
   const e = err as {
     code?: number;
-    data?: { status?: number; reason?: string; retryAfter?: string; body?: unknown };
+    data?: { status?: number; reason?: string; retryAfter?: unknown; body?: unknown };
   } | null;
   if (e?.data?.reason) return err; // already a domain error carrying a reason
   const status = e?.data?.status;
@@ -360,7 +373,11 @@ function classifyFetchError(
       );
     }
   }
-  if (status === 404 && path === '/docket-entries/' && typeof e?.data?.body === 'string') {
+  if (
+    status === 404 &&
+    (path === '/docket-entries/' || path === '/scotus-docket-entries/') &&
+    typeof e?.data?.body === 'string'
+  ) {
     const body = e.data.body;
     if (body.includes('"Invalid page.') || body.includes('"Invalid page: Deep API pagination')) {
       return validationError(
@@ -372,9 +389,9 @@ function classifyFetchError(
   }
   if (status === 404 || e?.code === JsonRpcErrorCode.NotFound) return notFoundForPath(path);
   if (status === 429 || e?.code === JsonRpcErrorCode.RateLimited) {
-    // fetchWithTimeout already read CourtListener's Retry-After off the response and put it
-    // on the error — carry it through instead of making the agent guess the wait.
-    const retryAfter = e?.data?.retryAfter ?? null;
+    // fetchWithTimeout already parsed CourtListener's Retry-After into whole seconds —
+    // carry it through instead of making the agent guess the wait.
+    const retryAfter = normalizeRetryAfter(e?.data?.retryAfter);
     return rateLimited(buildRateLimitMessage(retryAfter), rateLimitData(retryAfter, ctx));
   }
   return err;
@@ -390,11 +407,11 @@ function classifyFetchError(
  * here — `courtlistener_get_parties` advertises a longer one because it spends two
  * requests a call, and a service-local copy would publish the wrong text for it.
  */
-function rateLimitData(retryAfter: string | null, ctx: Context): Record<string, unknown> {
+function rateLimitData(retryAfter: number | null, ctx: Context): Record<string, unknown> {
   return {
     reason: 'rate_limited',
     retryable: false,
-    ...(retryAfter && { retryAfter }),
+    ...(retryAfter !== null && { retryAfter }),
     ...ctx.recoveryFor('rate_limited'),
   };
 }
@@ -402,32 +419,34 @@ function rateLimitData(retryAfter: string | null, ctx: Context): Record<string, 
 /**
  * Whether the retry ladder may sleep a 429 out inside the call.
  *
- * Only when CourtListener named a wait. `withRetry` then sleeps exactly that
- * interval — bounded by `maxDelayMs` and by what is left of the deadline — rather
- * than the blind 2/4/8 s backoff removed in #25, which could never clear a minute
- * window and coordinated nothing across concurrent calls. A 429 with no
- * `Retry-After` still fails fast on `retryable: false`.
+ * Only when CourtListener named a finite non-negative wait (including 0). `withRetry`
+ * then sleeps that interval — bounded by `maxDelayMs` and by what is left of the
+ * deadline — rather than the blind 2/4/8 s backoff removed in #25, which could never
+ * clear a minute window and coordinated nothing across concurrent calls. A 429 with no
+ * valid `Retry-After` still fails fast on `retryable: false`.
  */
 function isWaitableRateLimit(error: unknown): boolean {
   if (!(error instanceof McpError) || error.data?.reason !== 'rate_limited') return false;
-  const retryAfter = error.data.retryAfter;
-  return typeof retryAfter === 'string' && retryAfter.trim() !== '';
+  return normalizeRetryAfter(error.data.retryAfter) !== null;
 }
 
 /**
  * Remaps a pacer shed onto the advertised `rate_limited` reason. A shed and a 429
  * ask the same thing of the agent — wait the reported interval, then call again —
  * so publishing a second reason for it would widen every tool's contract without
- * widening what the agent can do about it. `retryAfter` is stringified to match the
- * raw header value the 429 path carries, so one shape reaches the client either way.
+ * widening what the agent can do about it. Both paths carry numeric whole seconds
+ * in `retryAfter`, so one shape reaches the client either way.
  *
  * Anything else passes through: a caller abort, a deadline expiry, and the 429
  * itself are already what they should be.
  */
 function classifyPacerShed(err: unknown, ctx: Context): unknown {
   if (!(err instanceof McpError) || err.data?.reason !== 'pacer_shed') return err;
-  // The pacer always dates its shed — `retryAfter` is the seconds until a slot opens.
-  const retryAfter = String(err.data.retryAfter);
+  // The pacer always dates its shed — `retryAfter` is the whole seconds until a slot opens.
+  const retryAfter = normalizeRetryAfter(err.data.retryAfter);
+  if (retryAfter === null) {
+    return rateLimited(buildRateLimitMessage(null), rateLimitData(null, ctx), { cause: err });
+  }
   return rateLimited(buildPacedOutMessage(retryAfter), rateLimitData(retryAfter, ctx), {
     cause: err,
   });
@@ -752,20 +771,40 @@ export class CourtListenerService {
         recovery: { hint: RECOVERY_HINTS.docket },
       });
     }
-    // /dockets/{id}/ does not include docket_entries — fetch separately from /docket-entries/.
-    // /docket-entries/ is page-paginated (?page=N); page_size is ignored upstream (always 20/page).
-    const entries = await this.get<CourtListenerPage<DocketEntry>>(
-      '/docket-entries/',
-      {
-        docket: docketId,
-        page: entriesPage,
-        page_size: entriesPageSize,
-        order_by: filters?.newestFirst ? '-date_filed,-id' : 'entry_number',
-        date_filed__gte: filters?.from,
-        date_filed__lte: filters?.to,
-      },
-      ctx,
-    );
+    const isScotus = data.court_id === 'scotus';
+    data.entries_source = isScotus ? 'scotus' : 'pacer';
+    /**
+     * /dockets/{id}/ does not include docket entries — fetch separately from
+     * /scotus-docket-entries/ for Supreme Court dockets or /docket-entries/ for
+     * PACER/RECAP dockets. On /scotus-docket-entries/, composite order_by selects
+     * page-number pagination (numeric count, ?page=N, 404 "Invalid page.") and stays
+     * within ordering_fields (id, date_created); omitted or single-key order_by falls
+     * back to cursor pagination and ignores ?page=N.
+     */
+    const entries = isScotus
+      ? await this.get<CourtListenerPage<ScotusDocketEntry>>(
+          '/scotus-docket-entries/',
+          {
+            docket: docketId,
+            page: entriesPage,
+            order_by: filters?.newestFirst ? '-id,-date_created' : 'id,date_created',
+            date_filed__gte: filters?.from,
+            date_filed__lte: filters?.to,
+          },
+          ctx,
+        )
+      : await this.get<CourtListenerPage<DocketEntry>>(
+          '/docket-entries/',
+          {
+            docket: docketId,
+            page: entriesPage,
+            page_size: entriesPageSize,
+            order_by: filters?.newestFirst ? '-date_filed,-id' : 'entry_number',
+            date_filed__gte: filters?.from,
+            date_filed__lte: filters?.to,
+          },
+          ctx,
+        );
     data.docket_entries = entries.results;
     // A count URL or absent count leaves the total unknown, independently of page length.
     const rawCount: unknown = entries.count;
@@ -780,6 +819,19 @@ export class CourtListenerService {
       data.docket_entries_overflow = {
         remaining_entries: remaining,
       };
+    }
+    return data;
+  }
+
+  /** Fetch a single Supreme Court filing document detail record (including `plain_text` and `docket_entry`). */
+  async getScotusDocument(documentId: number, ctx: Context): Promise<ScotusDocument> {
+    const data = await this.get<ScotusDocument>(`/scotus-documents/${documentId}/`, {}, ctx);
+    if (!data?.id) {
+      throw notFound(`SCOTUS document ${documentId} not found.`, {
+        reason: 'not_found',
+        documentId,
+        recovery: { hint: RECOVERY_HINTS.scotusDocument },
+      });
     }
     return data;
   }
@@ -806,6 +858,7 @@ export class CourtListenerService {
   async searchJudges(
     params: {
       q: string;
+      name?: string | undefined;
       appointer?: string | undefined;
       court?: string | undefined;
       political_affiliation?: string | undefined;
@@ -817,6 +870,7 @@ export class CourtListenerService {
     const query: Record<string, string | number | boolean | undefined> = {
       q: params.q,
       type: 'p',
+      name: params.name?.trim(),
       appointer: params.appointer,
       court: normalizeCourtFilter(params.court),
       political_affiliation: params.political_affiliation,

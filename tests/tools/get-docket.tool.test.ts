@@ -12,6 +12,7 @@ import type { Docket } from '@/services/courtlistener/types.js';
 
 const mockSvc = {
   getDocket: vi.fn(),
+  getScotusDocument: vi.fn(),
 } as unknown as CourtListenerService;
 
 beforeEach(() => {
@@ -72,7 +73,7 @@ describe('getDocketTool', () => {
     async (plain_text, is_available, text_status) => {
       const docket = structuredClone(baseDocket);
       Object.assign(docket.docket_entries[0]!, { docket: 8000 });
-      const document = docket.docket_entries[0]!.recap_documents[0]!;
+      const document = docket.docket_entries[0]!.recap_documents![0]!;
       Object.assign(document, { plain_text, is_available });
       mockSvc.getDocket = vi.fn().mockResolvedValue(docket);
       const contract = await runToolContract(getDocketTool, {
@@ -126,7 +127,7 @@ describe('getDocketTool', () => {
     const docket = structuredClone(baseDocket);
     const source = '😀\r\n<&>\\ * source '.repeat(5000);
     Object.assign(docket.docket_entries[0]!, { docket: 8000 });
-    Object.assign(docket.docket_entries[0]!.recap_documents[0]!, {
+    Object.assign(docket.docket_entries[0]!.recap_documents![0]!, {
       plain_text: source,
       description: 'large 😀'.repeat(4000),
       absolute_url: '/docket/8000/1/source/',
@@ -188,7 +189,7 @@ describe('getDocketTool', () => {
     }
     expect(text).toBe(source);
     expect(description).toBe('large 😀'.repeat(4000));
-    Object.assign(docket.docket_entries[0]!.recap_documents[0]!, {
+    Object.assign(docket.docket_entries[0]!.recap_documents![0]!, {
       plain_text: `${source}changed`,
     });
     await expect(call(token, {}, 'cold-replay')).rejects.toMatchObject({
@@ -213,7 +214,7 @@ describe('getDocketTool', () => {
     Object.assign(docket.docket_entries[0]!, {
       docket: 'https://www.courtlistener.com/api/rest/v4/dockets/8000/',
     });
-    Object.assign(docket.docket_entries[0]!.recap_documents[0]!, {
+    Object.assign(docket.docket_entries[0]!.recap_documents![0]!, {
       plain_text: 'Exact 😀\r\n<source> & *text*',
       is_available: false,
     });
@@ -242,7 +243,7 @@ describe('getDocketTool', () => {
   });
   it('keeps default listing free of nested filing text', async () => {
     const docket = structuredClone(baseDocket);
-    Object.assign(docket.docket_entries[0]!.recap_documents[0]!, {
+    Object.assign(docket.docket_entries[0]!.recap_documents![0]!, {
       plain_text: 'paid source text',
     });
     mockSvc.getDocket = vi.fn().mockResolvedValue(docket);
@@ -320,13 +321,35 @@ describe('getDocketTool', () => {
     mockSvc.getDocket = vi.fn().mockResolvedValue({
       ...baseDocket,
       court_id: 'scotus',
+      entries_source: 'scotus',
       court: 'https://www.courtlistener.com/api/rest/v4/courts/scotus/',
+      docket_entries: [
+        {
+          id: 879174,
+          entry_number: 363400,
+          date_filed: '2025-06-17',
+          description: 'Reply filed.',
+          scotus_documents: [
+            {
+              id: 292018,
+              document_number: 363400,
+              attachment_number: 1,
+              description: 'Main Document',
+              is_available: true,
+              page_count: 17,
+              filepath_local: 'recap/gov.uscourts.scotus.72483612/doc.pdf',
+            },
+          ],
+        },
+      ],
     });
     const ctx = createMockContext({ errors: getDocketTool.errors });
     const input = getDocketTool.input.parse({ docket_id: 8000 });
     const result = await getDocketTool.handler(input, ctx);
     expect(result.court).toBe('Supreme Court of the United States');
     expect(result.court_id).toBe('scotus');
+    expect(result.entries_source).toBe('scotus');
+    expect(result.entries![0]!.documents[0]!.uid).toBe('scotus_292018');
   });
 
   it('throws not_found for missing docket', async () => {
@@ -431,6 +454,7 @@ describe('getDocketTool', () => {
   it('formats output with case_name_full, jury_demand, and entry/doc IDs', () => {
     const output = getDocketTool.output.parse({
       docket_id: 8000,
+      entries_source: 'pacer',
       case_name: 'Apple v. Samsung',
       case_name_full: 'Apple Incorporated v. Samsung Electronics Co., Ltd.',
       court: 'N.D. Cal.',
@@ -456,6 +480,7 @@ describe('getDocketTool', () => {
           documents: [
             {
               id: 90001,
+              uid: null,
               document_number: '1',
               attachment_number: 2,
               description: 'Complaint',
@@ -471,6 +496,7 @@ describe('getDocketTool', () => {
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('8000');
     expect(text).toContain('Apple v. Samsung');
+    expect(text).toContain('**Entries source:** pacer');
     // case_name_full must be rendered
     expect(text).toContain('Apple Incorporated v. Samsung Electronics Co., Ltd.');
     // jury_demand must be rendered
@@ -481,11 +507,14 @@ describe('getDocketTool', () => {
     expect(text).toContain('90001');
     // attachment_number must be rendered
     expect(text).toContain('2');
+    // PACER rows carry no UID suffix
+    expect(text).not.toContain('(UID ');
   });
 
   it('format shows the continuation hint when next_cursor is set', () => {
     const output = getDocketTool.output.parse({
       docket_id: 8000,
+      entries_source: 'pacer',
       case_name: 'Apple v. Samsung',
       case_name_full: '',
       court: 'N.D. Cal.',
@@ -508,5 +537,380 @@ describe('getDocketTool', () => {
     // page number and next-page continuation hint must both render
     expect(text).toContain('**Page:** 1');
     expect(text).toContain('entries_page=2');
+  });
+
+  it('renders SCOTUS listing entries with entries_source, uid, and [unavailable] instead of [requires PACER]', async () => {
+    mockSvc.getDocket = vi.fn().mockResolvedValue({
+      ...baseDocket,
+      id: 72483612,
+      court_id: 'scotus',
+      entries_source: 'scotus',
+      court: 'https://www.courtlistener.com/api/rest/v4/courts/scotus/',
+      docket_number: '24-1132',
+      docket_entries_count: 2,
+      docket_entries_next_page: null,
+      docket_entries: [
+        {
+          id: 879170,
+          entry_number: null,
+          date_filed: '2025-03-13',
+          description: 'Application granted.',
+          scotus_documents: [],
+        },
+        {
+          id: 879174,
+          entry_number: 363400,
+          date_filed: '2025-06-17',
+          description: 'Reply filed.',
+          scotus_documents: [
+            {
+              id: 292018,
+              document_number: 363400,
+              attachment_number: 1,
+              description: 'Main Document',
+              is_available: true,
+              page_count: 17,
+              filepath_local: 'recap/gov.uscourts.scotus.72483612/doc1.pdf',
+            },
+            {
+              id: 292019,
+              document_number: null,
+              attachment_number: null,
+              description: 'Sealed Appendix',
+              is_available: false,
+              page_count: null,
+              filepath_local: null,
+            },
+          ],
+        },
+      ],
+    });
+
+    const contract = await runToolContract(getDocketTool, { docket_id: 72483612 });
+    expect(contract.isError).not.toBe(true);
+    expect(contract.structuredContent).toMatchObject({
+      docket_id: 72483612,
+      entries_source: 'scotus',
+      entries: [
+        { id: 879170, entry_number: null, documents: [] },
+        {
+          id: 879174,
+          entry_number: 363400,
+          documents: [
+            {
+              id: 292018,
+              uid: 'scotus_292018',
+              document_number: '363400',
+              attachment_number: 1,
+              is_available: true,
+              filepath_local:
+                'https://storage.courtlistener.com/recap/gov.uscourts.scotus.72483612/doc1.pdf',
+            },
+            {
+              id: 292019,
+              uid: 'scotus_292019',
+              document_number: null,
+              attachment_number: null,
+              is_available: false,
+              filepath_local: null,
+            },
+          ],
+        },
+      ],
+    });
+    const text = (contract.content[0] as { text: string }).text;
+    expect(text).toContain('**Entries source:** scotus');
+    expect(text).toContain(
+      'Doc ID 292018 (UID scotus_292018) #363400 attachment #1: Main Document, 17pp [available]',
+    );
+    expect(text).toContain('Doc ID 292019 (UID scotus_292019) #N/A: Sealed Appendix [unavailable]');
+    expect(text).not.toContain('[requires PACER]');
+  });
+
+  it('merges sparse /scotus-documents/ details, skips detail fetch when plain_text is inline, and classifies empty plain_text', async () => {
+    const scotusDocket = {
+      ...baseDocket,
+      id: 72483612,
+      court_id: 'scotus',
+      entries_source: 'scotus' as const,
+      docket_entries: [
+        {
+          id: 879174,
+          docket: 'https://www.courtlistener.com/api/rest/v4/dockets/72483612/',
+          entry_number: 363400,
+          date_filed: '2025-06-17',
+          description: 'Reply filed.',
+          scotus_documents: [
+            {
+              id: 292018,
+              document_number: 363400,
+              attachment_number: 1,
+              description: 'Main Document',
+              is_available: true,
+              page_count: 17,
+              filepath_local: 'recap/gov.uscourts.scotus.72483612/doc1.pdf',
+              absolute_url: '/docket/72483612/363400/1/purdue/',
+            },
+            {
+              id: 292019,
+              document_number: 363400,
+              attachment_number: 2,
+              description: 'Inline Document',
+              is_available: true,
+              page_count: 2,
+              filepath_local: null,
+              plain_text: 'Already inline text',
+            },
+          ],
+        },
+      ],
+    };
+
+    mockSvc.getDocket = vi.fn().mockResolvedValue(scotusDocket);
+    // Sparse detail payload omits metadata fields and carries empty plain_text -> not_extracted while preserving embedded metadata.
+    mockSvc.getScotusDocument = vi.fn().mockResolvedValue({
+      id: 292018,
+      docket_entry: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/879174/',
+      plain_text: '',
+    });
+
+    const result = await runToolContract(getDocketTool, {
+      docket_id: 72483612,
+      document_ids: [292018, 292019],
+    });
+    expect(result.isError).not.toBe(true);
+    // Only 292018 lacked inline plain_text; 292019 skipped getScotusDocument.
+    expect(mockSvc.getScotusDocument).toHaveBeenCalledTimes(1);
+    expect(mockSvc.getScotusDocument).toHaveBeenCalledWith(292018, expect.anything());
+    expect(result.structuredContent).toMatchObject({
+      kind: 'full',
+      entries_source: 'scotus',
+      selected_documents: [
+        {
+          id: 292018,
+          uid: 'scotus_292018',
+          entry_id: 879174,
+          document_number: '363400',
+          attachment_number: 1,
+          description: 'Main Document',
+          is_available: true,
+          page_count: 17,
+          filepath_local:
+            'https://storage.courtlistener.com/recap/gov.uscourts.scotus.72483612/doc1.pdf',
+          source_url: 'https://www.courtlistener.com/docket/72483612/363400/1/purdue/',
+          plain_text: '',
+          text_status: 'not_extracted',
+        },
+        {
+          id: 292019,
+          uid: 'scotus_292019',
+          entry_id: 879174,
+          plain_text: 'Already inline text',
+          text_status: 'available',
+        },
+      ],
+    });
+  });
+
+  it('format() is total across minimal, listing-only, selected-only, and combined shapes', () => {
+    const minimal = getDocketTool.output.parse({
+      docket_id: 1,
+      entries_source: 'scotus',
+      entries_page: 1,
+      next_cursor: null,
+    });
+    const minimalText = (getDocketTool.format!(minimal)[0] as { text: string }).text;
+    expect(minimalText).toContain('**Docket ID:** 1');
+    expect(minimalText).toContain('**Entries source:** scotus');
+    expect(minimalText).not.toContain('undefined');
+
+    const combined = getDocketTool.output.parse({
+      docket_id: 72483612,
+      entries_source: 'scotus',
+      entries_page: 1,
+      next_cursor: null,
+      case_name: 'Combined Case',
+      entries: [],
+      kind: 'full',
+      document_ids: [292018],
+      selected_documents: [
+        {
+          id: 292018,
+          uid: 'scotus_292018',
+          entry_id: 879174,
+          document_number: '363400',
+          attachment_number: 1,
+          description: 'Main Document',
+          is_available: true,
+          page_count: 17,
+          filepath_local: null,
+          source_url: null,
+          plain_text: 'Body',
+          text_status: 'available',
+        },
+      ],
+    });
+    const combinedText = (getDocketTool.format!(combined)[0] as { text: string }).text;
+    expect(combinedText).toContain('Combined Case');
+    expect(combinedText).toContain('scotus\\_292018');
+    expect(combinedText).toContain('**Response mode:** full');
+  });
+
+  it('binds SCOTUS retrieval cursors to entries_page, date bounds, order, and document_ids', async () => {
+    const bigText = 'SCOTUS brief body. '.repeat(2000);
+    mockSvc.getDocket = vi.fn().mockResolvedValue({
+      ...baseDocket,
+      id: 72483612,
+      court_id: 'scotus',
+      entries_source: 'scotus',
+      docket_entries: [
+        {
+          id: 879174,
+          docket: 'https://www.courtlistener.com/api/rest/v4/dockets/72483612/',
+          entry_number: 363400,
+          date_filed: '2025-06-17',
+          description: 'Reply filed.',
+          scotus_documents: [
+            {
+              id: 292018,
+              document_number: 363400,
+              attachment_number: 1,
+              description: 'Main Document',
+              is_available: true,
+              page_count: 17,
+              filepath_local: null,
+            },
+          ],
+        },
+      ],
+    });
+    mockSvc.getScotusDocument = vi.fn().mockResolvedValue({
+      id: 292018,
+      docket_entry: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/879174/',
+      plain_text: bigText,
+    });
+
+    const baseArgs = {
+      docket_id: 72483612,
+      entries_page: 2,
+      entries_filed_from: '2025-03-01',
+      entries_filed_to: '2025-06-30',
+      entries_order: 'newest_first' as const,
+      document_ids: [292018],
+    };
+    const first = await runToolContract(getDocketTool, baseArgs, {
+      context: { tenantId: 'scotus-bind' },
+    });
+    expect(first.isError).not.toBe(true);
+    const token = getDocketTool.output.parse(first.structuredContent).retrieval?.next_cursor;
+    expect(token).toBeTypeOf('string');
+    expect(mockSvc.getDocket).toHaveBeenCalledTimes(1);
+    expect(mockSvc.getScotusDocument).toHaveBeenCalledTimes(1);
+
+    // Changing any filter, page, order, or document_ids rejects before touching the service.
+    for (const mutated of [
+      { ...baseArgs, entries_page: 1 },
+      { ...baseArgs, entries_filed_from: '2025-03-02' },
+      { ...baseArgs, entries_filed_to: '2025-06-29' },
+      { ...baseArgs, entries_order: 'entry_number' as const },
+      { ...baseArgs, document_ids: [292019] },
+    ]) {
+      const bad = await runToolContract(
+        getDocketTool,
+        { ...mutated, cursor: token! },
+        { context: { tenantId: 'scotus-bind' } },
+      );
+      expect(bad.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_cursor' } },
+      });
+    }
+    expect(mockSvc.getDocket).toHaveBeenCalledTimes(1);
+    expect(mockSvc.getScotusDocument).toHaveBeenCalledTimes(1);
+
+    // Matching continuation succeeds with 0 upstream calls.
+    const next = await runToolContract(
+      getDocketTool,
+      { ...baseArgs, cursor: token! },
+      { context: { tenantId: 'scotus-bind' } },
+    );
+    expect(next.isError).not.toBe(true);
+    expect(next.structuredContent).toMatchObject({
+      kind: 'page',
+      entries_source: 'scotus',
+      entries_page: 2,
+    });
+    expect(mockSvc.getDocket).toHaveBeenCalledTimes(1);
+    expect(mockSvc.getScotusDocument).toHaveBeenCalledTimes(1);
+  });
+
+  it('fetches /scotus-documents/{id}/ and verifies ownership when embedded SCOTUS plain_text is null', async () => {
+    mockSvc.getDocket = vi.fn().mockResolvedValue({
+      id: 72483612,
+      case_name: 'Purdue Pharma L.P. v. Harrington',
+      case_name_full: '',
+      court: 'Supreme Court of the United States',
+      court_id: 'scotus',
+      entries_source: 'scotus',
+      date_filed: '2025-03-10',
+      date_terminated: null,
+      docket_number: '24-1132',
+      pacer_case_id: '',
+      assigned_to_str: null,
+      cause: '',
+      jury_demand: '',
+      jurisdiction_type: '',
+      docket_entries_count: 1,
+      docket_entries_next_page: null,
+      docket_entries: [
+        {
+          id: 879174,
+          docket: 'https://www.courtlistener.com/api/rest/v4/dockets/72483612/',
+          date_filed: '2025-06-17',
+          entry_number: 363400,
+          description: 'Reply filed.',
+          scotus_documents: [
+            {
+              id: 292018,
+              document_number: 363400,
+              attachment_number: 1,
+              description: 'Main Document',
+              is_available: true,
+              page_count: 17,
+              filepath_local: 'recap/gov.uscourts.scotus.72483612/doc.pdf',
+              plain_text: null,
+            },
+          ],
+        },
+      ],
+    });
+    mockSvc.getScotusDocument = vi.fn().mockResolvedValue({
+      id: 292018,
+      docket_entry: 'https://www.courtlistener.com/api/rest/v4/scotus-docket-entries/879174/',
+      plain_text: 'Fetched SCOTUS detail text',
+    });
+
+    const result = await runToolContract(
+      getDocketTool,
+      { docket_id: 72483612, document_ids: [292018] },
+      { context: { tenantId: 'scotus-null-plain-text' } },
+    );
+    expect(result.isError).not.toBe(true);
+    expect(mockSvc.getScotusDocument).toHaveBeenCalledExactlyOnceWith(292018, expect.anything());
+    expect(result.structuredContent).toMatchObject({
+      entries_source: 'scotus',
+      selected_documents: [
+        {
+          id: 292018,
+          uid: 'scotus_292018',
+          plain_text: 'Fetched SCOTUS detail text',
+          text_status: 'available',
+        },
+      ],
+    });
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain(
+      '[CourtListener file](<https://storage.courtlistener.com/recap/gov.uscourts.scotus.72483612/doc.pdf>)',
+    );
+    expect(text).not.toContain('[RECAP file]');
   });
 });
