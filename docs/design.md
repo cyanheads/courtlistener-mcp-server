@@ -10,9 +10,9 @@
 | `courtlistener_get_opinion` | Fetch the text and metadata for an opinion cluster, with bounded continuation | `cluster_id`, `sections`, `text`, `cursor` | `readOnlyHint`, `idempotentHint` |
 | `courtlistener_get_citations` | Retrieve the citation network for an opinion: what it cites, and what cites it | `cluster_id`, `direction`, `statuses`, `court`, `filed_after`, `filed_before`, `order_by`, `page_size` | `readOnlyHint`, `openWorldHint` |
 | `courtlistener_search_dockets` | Search RECAP federal court dockets with party name, attorney, court, and date filters | `q`, `court`, `filed_after`, `filed_before`, `party_name`, `page_size` | `readOnlyHint`, `openWorldHint` |
-| `courtlistener_get_docket` | Fetch docket metadata and entries for a single federal case by docket ID | `docket_id` | `readOnlyHint`, `idempotentHint` |
+| `courtlistener_get_docket` | Fetch docket metadata and entries for a single federal case by docket ID | `docket_id`, `entries_page`, `entries_order`, `document_ids`, `cursor` | `readOnlyHint`, `idempotentHint` |
 | `courtlistener_get_parties` | Fetch parties and attorneys of record for a RECAP federal docket | `docket_id`, `cursor`, `attorney_cursor`, `page_size` | `readOnlyHint`, `idempotentHint` |
-| `courtlistener_search_judges` | Search judge/person records by name, appointing president, court, or political affiliation | `q`, `appointer`, `court`, `political_affiliation`, `page_size` | `readOnlyHint`, `openWorldHint` |
+| `courtlistener_search_judges` | Search judge/person records by name, appointing president, court, or political affiliation | `q`, `name`, `appointer`, `court`, `political_affiliation`, `page_size` | `readOnlyHint`, `openWorldHint` |
 | `courtlistener_get_judge` | Fetch biographical profile, appointment history, and education for a single judge | `person_id` | `readOnlyHint`, `idempotentHint` |
 | `courtlistener_lookup_courts` | List courts filtered by jurisdiction type, active/inactive status, and scraper coverage | `jurisdiction`, `status`, `has_opinion_scraper` | `readOnlyHint`, `openWorldHint` |
 | `courtlistener_lookup_citation` | Resolve legal citations (e.g., "410 U.S. 113") to cluster IDs and case metadata — one entry per citation found in the input | `citation` | `readOnlyHint`, `idempotentHint` |
@@ -68,7 +68,7 @@ Single service, single base URL. Auth via `Authorization: Token <token>` header.
 | Noun | Operations | Endpoint |
 |:-----|:-----------|:---------|
 | Opinion cluster | search, get | `/search/?type=o`, `/clusters/{id}/` |
-| Docket | search, get | `/search/?type=r`, `/dockets/{id}/` |
+| Docket | search, get | `/search/?type=r`, `/dockets/{id}/`, `/docket-entries/` (PACER/RECAP), `/scotus-docket-entries/` + `/scotus-documents/{id}/` (Supreme Court) |
 | Parties/attorneys | get (by docket) | `/parties/?docket={id}`, `/attorneys/` (batch) |
 | Judge/person | search, get | `/search/?type=p`, `/people/{id}/` |
 | Court | list/filter | `/courts/` |
@@ -109,14 +109,14 @@ Each step is independently testable.
 
 Search the 9M+ opinion corpus. Returns a list of opinion cluster summaries with embedded opinion snippets.
 
-Keyword searches advertise `q` and accept `query` as an alias. Use one spelling per call and `q: "*"` for filter-only queries. Search and citation `court` filters resolve known IDs case-insensitively to canonical spelling and normalize space/comma separators. Unfamiliar IDs retain their casing. Bundled IDs inform empty-result guidance but never exclude a live ID. Opinion and oral search request highlighting and remove its markup. Generated citation searches retain opening excerpts. A preview uses the first variant that supplies one and is not evidence of citation treatment.
+Keyword searches (`courtlistener_search_opinions`, `courtlistener_search_dockets`, `courtlistener_search_judges`, `courtlistener_search_oral_arguments`) declare `inputAliases: { query: 'q', limit: 'page_size' }`, and the remaining three `page_size` tools (`courtlistener_search_financial_disclosures`, `courtlistener_get_citations`, `courtlistener_get_parties`) declare `inputAliases: { limit: 'page_size' }`; send one spelling per call (`courtlistener_get_docket` uses `entries_page_size` and `courtlistener_lookup_courts` uses `page`, so neither accepts `limit`). On all four keyword searches, `q` is optional when at least one non-empty filter is supplied — omitting `q` sends `q: "*"` upstream (and `courtlistener_search_opinions` reports `effectiveQuery: "*"`). Passing `q: "*"` explicitly still works; an explicit empty or whitespace-only `q`, or omitting `q` with no non-empty filter, fails locally as `empty_query`. Search and citation `court` filters resolve known IDs case-insensitively to canonical spelling and normalize space/comma separators. Unfamiliar IDs retain their casing. Bundled IDs inform empty-result guidance but never exclude a live ID. Opinion and oral search request highlighting and remove its markup. Generated citation searches retain opening excerpts. A preview uses the first variant that supplies one and is not evidence of citation treatment.
 
 Opinion search omits `opinions[].cites` unless `include: ["cites"]` is selected. The complete array then retains its source order and field path without another upstream request.
 
 **Input schema:**
 ```ts
-q: z.string()
-  .describe('Full-text query. Supports field syntax (caseName:"roe v wade", court_id:scotus, judge:"Alito") and boolean operators (AND, OR, NOT). Use plain English for semantic-style queries or legal citations.'),
+q: z.string().trim().optional()
+  .describe('Full-text query. Optional when at least one filter (court, filed_after, filed_before, status) is set — omit q or pass "*" for a filter-only search. Supports field syntax (caseName:"roe v wade", court_id:scotus, judge:"Alito") and boolean operators (AND, OR, NOT).'),
 court: z.string().optional()
   .describe('Filter to a specific court by court ID (e.g., "scotus", "ca9", "nyed"). Use courtlistener_lookup_courts to find court IDs.'),
 filed_after: z.string().optional()
@@ -162,6 +162,7 @@ cursor: z.string().optional()
 |:-------|:-----|:-----|:----------|
 | `rate_limited` | `RateLimited` | 429 response or request-slot wait budget exhausted | No — wait out the reported Retry-After interval |
 | `invalid_query` | `ValidationError` | CourtListener rejects caller-authored query or filter syntax with a recognized diagnostic | No — correct syntax before searching again |
+| `empty_query` | `ValidationError` | `q` is empty or whitespace-only after trimming, or `q` is omitted without any non-empty filter | No — supply search terms or a filter |
 
 ---
 
@@ -208,7 +209,8 @@ enrichment_cursor: z.string().optional(), // enrichment_retrieval.next_cursor
     html_text?: string,        // source markup when selected by text mode
     plain_text?: string,       // readable text when selected by text mode
     cites: number[],           // opinion IDs this opinion cites
-    download_url: string | null,
+    download_url: string | null, // originating court's copy
+    local_path: string | null,   // CourtListener's hosted copy (https://storage.courtlistener.com/...); preferred over download_url
   }>,
 }
 ```
@@ -216,8 +218,8 @@ enrichment_cursor: z.string().optional(), // enrichment_retrieval.next_cursor
 **Errors:**
 | Reason | Code | When | Retryable |
 |:-------|:-----|:-----|:----------|
-| `not_found` | `NotFound` | Cluster ID does not exist | Yes — verify ID from search |
-| `rate_limited` | `ServiceUnavailable` | 429 | Yes |
+| `not_found` | `NotFound` | Cluster ID does not exist | No — verify ID from search |
+| `rate_limited` | `RateLimited` | 429 response or request-slot wait budget exhausted | No — wait out the reported Retry-After interval |
 
 ---
 
@@ -337,18 +339,18 @@ Blank and oversized input are both rejected before the request is sent — `Cita
 
 ### `courtlistener_search_dockets`
 
-Search RECAP federal court dockets. RECAP is a crowd-sourced mirror of PACER (the federal court filing system) — coverage varies by court and date. Returns docket metadata with up to 3 sample document entries per docket.
+Search RECAP federal court dockets. RECAP is a crowd-sourced mirror of PACER (the federal court filing system) — coverage varies by court and date. Returns docket metadata with up to 3 sample document entries per docket. Accepts `inputAliases: { query: 'q', limit: 'page_size' }`; `q` is optional when at least one non-empty filter (`court`, `party_name`, `filed_after`, `filed_before`) is supplied (omitting `q` sends `q: "*"` upstream; explicit empty/whitespace `q` or omitting `q` without a filter fails locally as `empty_query`).
 
-Default rows carry indexed `party_count`, `attorney_count`, and `firm_count`: null for absent source arrays, zero for empty arrays. Complete names are opt-in with `include: ["parties", "attorneys", "firms"]`. These counts are not docket-scoped representation totals; use `courtlistener_get_parties` for that relationship. Search `totalCount` is an upstream estimate for large result sets.
+Default rows carry indexed `party_count`, `attorney_count`, and `firm_count`: null for absent source arrays, zero for empty arrays. Complete names are opt-in with `include: ["parties", "attorneys", "firms"]`. These counts are not docket-scoped representation totals; use `courtlistener_get_parties` for that relationship. In `sample_documents[]`, `id` is a PACER document ID (`null` for Supreme Court and other non-PACER rows), `uid` carries the source-prefixed identifier (`"scotus_<id>"` for non-PACER rows, `null` for PACER rows), and unavailable SCOTUS/non-PACER rows render `[unavailable]` instead of `[requires PACER]`; pass `docket_id` to `courtlistener_get_docket` to list selectable entries (which routes `court_id === "scotus"` to Supreme Court entries). Search `totalCount` is an upstream estimate for large result sets.
 
 **Input schema:**
 ```ts
-q: z.string()
-  .describe('Query terms matched against case name, docket number, party names, and attorney names. Example: "Apple Inc patent infringement".'),
+q: z.string().trim().optional()
+  .describe('Query terms matched against case name, docket number, party names, and attorney names. Optional when at least one filter (court, party_name, filed_after, filed_before) is set — omit q or pass "*" for a filter-only search.'),
 court: z.string().optional()
   .describe('Filter to a specific federal court ID (e.g., "dnd", "cacd", "deb" for Delaware Bankruptcy). Use courtlistener_lookup_courts to find court IDs.'),
-party_name: z.string().optional()
-  .describe('Filter to dockets listing a specific party by name — applied in addition to (AND with) the q query, not instead of it. More precise than including party names in q when the party name is known.'),
+party_name: z.string().trim().optional()
+  .describe('Filter to dockets listing a specific party by name — can be used without q or combined (AND) with q. More precise than including party names in q when the party name is known.'),
 include: z.array(z.enum(['parties', 'attorneys', 'firms'])).optional(),
 filed_after: z.string().optional()
   .describe('Earliest case filing date (ISO 8601).'),
@@ -385,7 +387,8 @@ cursor: z.string().optional()
     attorneys?: string[],      // when included
     firms?: string[],          // when included
     sample_documents: Array<{   // up to 3 sample filings
-      id: number,
+      id: number | null,        // PACER document ID; null for SCOTUS and other non-PACER rows
+      uid: string | null,       // source-prefixed ID (e.g. "scotus_<id>") for non-PACER rows; null for PACER rows
       description: string,
       short_description: string | null,
       date_filed: string,
@@ -402,25 +405,31 @@ cursor: z.string().optional()
 
 ### `courtlistener_get_docket`
 
-Fetch docket metadata and one entries page for a federal case. Pass the numeric value of the top-level `next_cursor` as `entries_page`. Listings include linked opinion, audio, and judge IDs alongside `date_argued`, `suit_nature`, `appeal_from`, and `date_last_filing` from the same docket request. Entries default to ascending entry number. Inclusive filing-date bounds and newest-first order let callers reach recent filings beyond CourtListener's 100-page window. Selected-document retrieval binds the filters and order because they determine page membership.
+Fetch docket metadata and one entries page for a federal case, routing Supreme Court dockets (`court_id === "scotus"`) to `/scotus-docket-entries/` (with `/scotus-documents/{id}/` for selected documents) and all other federal dockets to PACER/RECAP `/docket-entries/`. Both listing and selected responses carry `entries_source: "pacer" | "scotus"`; on selected responses `entries_source` is included in the normalized view hashed into the retrieval cursor digest. Pass the numeric value of the top-level `next_cursor` as `entries_page`. Listings include linked opinion, audio, and judge IDs alongside `date_argued`, `suit_nature`, `appeal_from`, and `date_last_filing` from the same docket request. Each document carries `uid` (`"scotus_<id>"` for Supreme Court rows; `null` for PACER/RECAP rows), `document_number` normalizes to `string | null`, and unavailable Supreme Court listing rows render `[unavailable]` rather than `[requires PACER]`.
 
-`document_ids` selects embedded RECAP records on that page only. Each selected entry must explicitly link to the requested docket; absent IDs and unverified ownership fail before text is returned. Selection adds no document-detail request, page walk, extraction, or PACER purchase. Raw `plain_text` and source/storage links are preserved; `text_status` distinguishes available, unavailable, not_extracted, and unknown independently of file availability. Oversized selections use the shared 24,000-byte retrieval contract on both response surfaces. Continue with `cursor`, retaining docket ID, entries page, date bounds, order, and normalized selection. `retrieval.next_cursor` is separate from entries pagination. Listing-only fields are optional in selected responses.
+On PACER/RECAP dockets, entries default to ascending `entry_number`, and `entries_order: "newest_first"` sends `-date_filed,-id`. On Supreme Court dockets, `entry_number` may be `null`, and requests send composite `order_by` (`id,date_created` default / `-id,-date_created` for `newest_first`) to select page-number pagination (`?page=N`, numeric `count`, 404 `"Invalid page."`) — omitted or single-key `order_by` falls back to cursor pagination upstream and ignores `?page=N`. Inclusive filing-date bounds (`entries_filed_from`, `entries_filed_to`) and newest-first order let callers reach recent filings beyond CourtListener's 100-page window. Selected-document retrieval binds the filters and order because they determine page membership.
+
+`document_ids` selects documents on that page in the docket's `entries_source` namespace. Each selected entry must explicitly carry a `docket` relation matching `docket_id`; absent IDs fail as `document_not_on_page` and unverified ownership fails as `document_ownership_unverified` before text is returned. On PACER/RECAP dockets, embedded `plain_text` is read directly from `/docket-entries/` (**2 requests** cold: docket + entries page; **0 requests** warm on snapshot continuations). On Supreme Court dockets, each selected document without embedded `plain_text` fetches `/scotus-documents/{id}/` sequentially in ascending ID order and verifies its `docket_entry` URI against the owning entry ID (`document_ownership_unverified`) before snapshot admission (**2 + N requests** cold for `N` selected documents; **0 requests** warm on snapshot continuations). Selection performs no page walk, PDF extraction, or PACER purchase. Raw `plain_text` and source/storage links are preserved; `text_status` distinguishes `available`, `unavailable`, `not_extracted`, and `unknown` independently of file availability. Oversized selections use the shared 24,000-byte retrieval contract on both response surfaces. Continue with `cursor`, retaining docket ID, entries page, date bounds, order, and normalized selection. `retrieval.next_cursor` is separate from entries pagination. Listing-only fields are optional in selected responses.
 
 **Input schema:**
 ```ts
 docket_id: z.number().int()
   .describe('Docket ID from a search result\'s docket_id field or from an opinion cluster result.'),
 entries_page: z.number().int().min(1).optional().default(1),
-document_ids: z.array(z.number().int().positive().safe()).min(1).optional(),
+document_ids: z.array(z.number().int().positive().safe()).min(1).optional(), // scoped to entries_source namespace
 cursor: z.string().optional(), // selected-document retrieval.next_cursor
 entries_page_size: z.number().int().min(1).optional().default(20)
-  .describe('Positive requested size, bounded to 50 upstream. CourtListener ignores it and serves fixed 20-row pages.'),
+  .describe('Positive requested size, bounded to 50 upstream. CourtListener ignores it and serves fixed 20-row pages (limit is not an alias).'),
+entries_filed_from: z.iso.date().optional(),
+entries_filed_to: z.iso.date().optional(),
+entries_order: z.enum(['entry_number', 'newest_first']).optional(),
 ```
 
-**Listing fields:** Selected responses instead expose `kind`, `document_ids`, `selected_documents`, and optional retrieval fields alongside docket/page identity and entries continuation. See [the output schema](../src/mcp-server/tools/definitions/get-docket.tool.ts) for both modes.
+**Listing fields:** Selected responses instead expose `kind`, `entries_source`, `document_ids`, `selected_documents`, and optional retrieval fields alongside docket/page identity and entries continuation. See [the output schema](../src/mcp-server/tools/definitions/get-docket.tool.ts) for both modes.
 ```ts
 {
   docket_id: number,
+  entries_source: 'pacer' | 'scotus',
   case_name: string,
   case_name_full: string,
   court: string,
@@ -437,17 +446,18 @@ entries_page_size: z.number().int().min(1).optional().default(20)
   total_entries: number | null, // unknown when upstream supplies no numeric count; never page length
   entries: Array<{
     id: number,
-    entry_number: number | null,
+    entry_number: number | null, // may be null on Supreme Court dockets
     date_filed: string,
     description: string,
     documents: Array<{
       id: number,
+      uid: string | null,             // "scotus_<id>" for Supreme Court rows; null for PACER/RECAP
       document_number: string | null,
       attachment_number: number | null,
       description: string,
       is_available: boolean,
       page_count: number | null,
-      filepath_local: string | null,  // URL if available via RECAP
+      filepath_local: string | null,  // CourtListener storage URL if available
     }>,
   }>,
 }
@@ -457,13 +467,15 @@ entries_page_size: z.number().int().min(1).optional().default(20)
 
 ### `courtlistener_search_judges`
 
-Search judge/person records. Returns biographical data, appointment history, and position list.
+Search judge/person records. Returns biographical data, appointment history, and position list. Accepts `inputAliases: { query: 'q', limit: 'page_size' }`. `q` is optional when at least one non-empty filter (`name`, `appointer`, `court`, `political_affiliation`) is supplied (omitting `q` sends `q: "*"` upstream; explicit empty/whitespace `q` or omitting `q` with no filter fails locally as `empty_query`). Use `name` for targeted judge-name lookups without matching former clerks or biographical text; `name` and `appointer` are trimmed before filtering and can be used without `q` or ANDed with `q` and other filters.
 
 **Input schema:**
 ```ts
-q: z.string()
-  .describe('Search query — judge name, court, city, or relevant keywords.'),
-appointer: z.string().optional()
+q: z.string().trim().optional()
+  .describe('Full-text query across judge records (biographical text, courts, cities, clerkships, keywords). Optional when at least one filter (name, appointer, court, political_affiliation) is set — omit q or pass "*" for a filter-only search.'),
+name: z.string().trim().optional()
+  .describe('Filter by judge name (e.g., "Alito", "Sotomayor"). Matches the person\'s name rather than biographical mentions like former clerks. Can be used without q or combined (AND) with q and other filters.'),
+appointer: z.string().trim().optional()
   .describe('Filter by appointing president\'s last name (e.g., "Obama", "Trump", "Biden"). Matches against the appointer field in position records.'),
 court: z.string().optional()
   .describe('Filter to judges who have held a position at this court (e.g., "scotus", "ca9"). Use court_id strings from courtlistener_lookup_courts.'),
@@ -601,12 +613,12 @@ The snapshot (`src/services/courtlistener/court-names-data.ts`, regenerate via `
 
 ### `courtlistener_search_oral_arguments`
 
-Search appellate oral argument audio recordings — the largest public collection of oral argument audio. Returns recording metadata with download URL.
+Search appellate oral argument audio recordings — the largest public collection of oral argument audio. Returns recording metadata with download URL. Accepts `inputAliases: { query: 'q', limit: 'page_size' }`; `q` is optional when at least one non-empty filter (`court`, `argued_after`, `argued_before`) is supplied (omitting `q` sends `q: "*"` upstream; explicit empty/whitespace `q` or omitting `q` with no filter fails locally as `empty_query`).
 
 **Input schema:**
 ```ts
-q: z.string()
-  .describe('Query terms matched against case name and transcribed argument text (where available).'),
+q: z.string().trim().optional()
+  .describe('Query terms matched against case name and transcribed argument text. Optional when at least one filter (court, argued_after, argued_before) is set — omit q or pass "*" for a filter-only search.'),
 court: z.string().optional()
   .describe('Filter to a specific court (e.g., "scotus", "ca9").'),
 argued_after: z.string().optional()
@@ -662,7 +674,7 @@ cursor: z.string().optional()
 ### "Look up a judge's record"
 | # | Call | Tool |
 |:--|:-----|:-----|
-| 1 | Search for judge | `courtlistener_search_judges(q="name", court="scotus")` |
+| 1 | Search for judge | `courtlistener_search_judges(name="name", court="scotus")` |
 | 2 | Full biography + appointment history | `courtlistener_get_judge(person_id)` |
 | 3 | Find their authored opinions (optional) | `courtlistener_search_opinions(q='judge:"Last Name"', court=court_id)` |
 
@@ -696,7 +708,7 @@ cursor: z.string().optional()
 
 **Financial disclosure retrieval.** `courtlistener_search_financial_disclosures` supplies disclosure IDs; `courtlistener_get_financial_disclosure` fetches typed line items, decodes form codes, and pages oversized selected categories through bounded retrieval.
 
-**Continuation snapshots.** First calls fetch fresh source; matching continuations can reuse raw source for five minutes from fetch completion. The shared cache isolates service identity, tenant, and source context, retains at most 16 MiB of serialized payload across 256 entries, and bypasses missing tenants or oversized sources. Successful selected-docket admission requires both page membership and docket ownership. Misses refetch and retain existing digest checks; failures never serve expired data. No in-flight fetch is shared, so one caller cannot cancel another's work. `source_fetched_at` is applied at finalization and counted in wire limits without changing source digests or legacy unit placement. Opinion primary snapshots exclude live docket enrichment; v1 and enrichment-only calls fetch primary source afresh.
+**Continuation snapshots.** First calls fetch fresh source; matching continuations can reuse raw source for five minutes from fetch completion. The shared cache isolates service identity, tenant, and source context, retains at most 16 MiB of serialized payload across 256 entries, and bypasses missing tenants or oversized sources. Successful selected-docket admission requires page membership, entry-to-docket ownership verification, and (for Supreme Court selections) sequential `/scotus-documents/{id}/` detail fetching with `docket_entry` back-link verification before admission — so warm continuations spend 0 requests for both PACER/RECAP and Supreme Court selections. Misses refetch and retain existing digest checks; failures never serve expired data. No in-flight fetch is shared, so one caller cannot cancel another's work. `source_fetched_at` is applied at finalization and counted in wire limits without changing source digests or legacy unit placement. Opinion primary snapshots exclude live docket enrichment; v1 and enrichment-only calls fetch primary source afresh.
 
 **Default search detail.** Docket indexed-roster counts and opt-in arrays preserve page membership while reducing repeated names. Opinion search similarly makes per-variant citation ID arrays opt-in. Missing rosters remain unknown, distinct from empty rosters; neither indexed names nor citation edges establish a legal relationship on their own.
 
@@ -704,7 +716,7 @@ cursor: z.string().optional()
 
 **Oral argument detail retrieval.** `courtlistener_get_oral_argument` takes an audio ID from search or a docket and returns recording metadata, the originating court's `download_url`, CourtListener's `local_path` MP3, and the available transcript. Long transcripts and metadata follow the same bounded retrieval contract as opinions and disclosures.
 
-**Embedded filing text without PDF extraction.** `courtlistener_get_docket` returns extracted text embedded in the requested entries page when `document_ids` selects records with verified docket ownership. Text availability is independent of the stored PDF's `is_available` flag. Source and storage links remain available, but the server does not download or parse PDFs, purchase PACER documents, or extract missing text.
+**Embedded filing text without PDF extraction.** `courtlistener_get_docket` returns extracted text for `document_ids` on the requested entries page after verifying entry-to-docket ownership: PACER/RECAP dockets read embedded `plain_text` directly from `/docket-entries/` (2 requests cold), while Supreme Court dockets (`court_id === "scotus"`) fetch each selected document's `/scotus-documents/{id}/` detail record sequentially and verify its `docket_entry` back-link before snapshot admission (2 + N requests cold, 0 warm). Text availability is independent of the stored PDF's `is_available` flag. Source and storage links remain available, but the server does not download or parse PDFs, purchase PACER documents, or extract missing text.
 
 ---
 
@@ -712,7 +724,7 @@ cursor: z.string().optional()
 
 - **A tight daily free-tier budget** (125 req/day published; varies by token tier). A session doing search + get + citations + judge lookup spends roughly 8–10 requests. Heavy users hit the daily cap within hours. Server should surface rate-limit state in error messages, distinguishing minute/hour/day throttle.
 - **RECAP docket coverage is partial.** Not all PACER documents are publicly available — those marked `is_available: false` require RECAP filing or payment via CourtListener. The tool surface cannot fix this.
-- **Opinion text may be partial or HTML.** Some opinions link to `download_url` with no local text stored. The `get_opinion` handler should surface the download URL when text is absent.
+- **Opinion text may be partial or HTML.** Some opinions have no local text stored. `courtlistener_get_opinion` returns both `local_path` (CourtListener's hosted copy at `https://storage.courtlistener.com/...`, preferred) and `download_url` (the originating court's copy), recommending `local_path` first when text is absent.
 - **Citation network is approximate.** CourtListener's citation extraction is automated — minor formatting variants can miss links. `cite_count` is directional guidance, not a definitive legal citation count.
 - **No state court docket data.** RECAP is federal courts only (PACER). State court dockets are not available.
 
@@ -738,7 +750,7 @@ cursor: z.string().optional()
 ### Pagination
 - `/search/`-backed tools (opinions, dockets, judges, oral arguments, citation network) are cursor-based (opaque string in `next` URL): do NOT use `page=N` — cursor pagination is required for consistent results
 - Which paginator a non-`/search/` list endpoint gets is per-viewset, not a property of "non-search endpoints" as a class — check the viewset before assuming. `cl/api/pagination.py`'s `VersionBasedPagination` (the DRF default here) routes a v4 request to `CursorPagination` when the effective ordering key is in the viewset's `cursor_ordering_fields`, and to `PageNumberPagination` otherwise. A viewset that sets `pagination_class` explicitly opts out entirely.
-- Page-number paginated, exposing a 1-indexed `page` input: `/docket-entries/` (`courtlistener_get_docket`) and `/courts/` (`courtlistener_lookup_courts` — `CourtViewSet.pagination_class = PageNumberPagination`, the plain DRF paginator with no cursor support). Each caps the page at ~20 rows regardless of `page_size` and returns the next page number as `next_cursor`
+- Page-number paginated, exposing a 1-indexed `page` input: `/docket-entries/` and `/scotus-docket-entries/` (`courtlistener_get_docket`; `/scotus-docket-entries/` uses composite `order_by` `id,date_created` or `-id,-date_created` so `VersionBasedPagination` selects `PageNumberPagination` rather than `CursorPagination`), and `/courts/` (`courtlistener_lookup_courts` — `CourtViewSet.pagination_class = PageNumberPagination`, the plain DRF paginator with no cursor support). Each caps the page at ~20 rows regardless of `page_size` and returns the next page number as `next_cursor`
 - `/parties/` and `/attorneys/` both inherit `VersionBasedPagination` and default to `CursorPagination` because their `ordering = "-id"` sits inside `cursor_ordering_fields`. A page number re-serves the first page. Both emit `count` as a URL string. `courtlistener_get_parties` forwards the parties cursor directly and wraps the roster cursor with progress for the same parties page.
 
 ### Rate limit throttles (published free tier; actual limits vary by token tier)
