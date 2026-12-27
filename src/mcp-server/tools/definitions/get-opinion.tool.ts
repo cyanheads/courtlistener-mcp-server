@@ -20,7 +20,7 @@ import {
   retrieve,
 } from '@/services/courtlistener/retrieval.js';
 import { readRetrievalSnapshot } from '@/services/courtlistener/retrieval-snapshot.js';
-import { idFromUri } from '@/services/courtlistener/uri.js';
+import { idFromUri, toStorageUrl } from '@/services/courtlistener/uri.js';
 
 /**
  * CourtListener's `o_type_index_map` (cl/search/constants.py) → the labels the search
@@ -66,7 +66,7 @@ const OpinionVariant = z
     html_text: z
       .string()
       .describe(
-        'Full opinion text as HTML, drawn from the best available variant (citation-linked when present); empty only when no HTML text is stored — use download_url then.',
+        'Full opinion text as HTML, drawn from the best available variant (citation-linked when present); empty only when no HTML text is stored — prefer local_path, falling back to download_url.',
       ),
     plain_text: z
       .string()
@@ -77,7 +77,15 @@ const OpinionVariant = z
     download_url: z
       .string()
       .nullable()
-      .describe('Direct download URL for the original opinion document; null if not available.'),
+      .describe(
+        "URL of the originating court's copy of the opinion document; null if not available. Often plain HTTP and prone to rot — prefer local_path.",
+      ),
+    local_path: z
+      .string()
+      .nullable()
+      .describe(
+        'CourtListener-hosted copy of the source document (https://storage.courtlistener.com/...); null if not stored.',
+      ),
   })
   .partial({
     type: true,
@@ -85,6 +93,7 @@ const OpinionVariant = z
     html_text: true,
     plain_text: true,
     download_url: true,
+    local_path: true,
     cites: true,
   })
   .describe(
@@ -369,6 +378,7 @@ export const getOpinionTool = tool('courtlistener_get_opinion', {
           return id !== null ? [id] : [];
         }),
         download_url: op.download_url ?? null,
+        ...(cursor?.v === 1 ? {} : { local_path: toStorageUrl(op.local_path ?? null) }),
       };
     });
 
@@ -598,15 +608,24 @@ export const getOpinionTool = tool('courtlistener_get_opinion', {
         lines.push(
           `**Download:** ${downloadUrl === null ? 'null' : markdownLink('Open URL', downloadUrl)}`,
         );
+      const localPath = originalOpinions?.[index]?.local_path;
+      if (localPath !== undefined)
+        lines.push(
+          `**CourtListener copy:** ${localPath === null ? 'null' : markdownLink('CourtListener copy', localPath)}`,
+        );
 
       // Full opinion text — no truncation; overflow is handled by the outline arm.
       // plain_text is shown first as it is typically cleaner.
       if (op.plain_text) lines.push(`\n${op.plain_text}`);
       if (op.html_text) lines.push(`\n**html_text:** ${op.html_text}`);
-      if (op.plain_text === '' && op.html_text === '' && op.download_url) {
-        lines.push(
-          `\n*Opinion text not stored locally. Use download_url to retrieve the document.*`,
-        );
+      if (op.plain_text === '' && op.html_text === '' && (localPath || downloadUrl)) {
+        const target =
+          localPath && downloadUrl
+            ? 'local_path (or download_url)'
+            : localPath
+              ? 'local_path'
+              : 'download_url';
+        lines.push(`\n*Opinion text not stored locally. Use ${target} to retrieve the document.*`);
       }
     }
 

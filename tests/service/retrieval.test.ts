@@ -230,14 +230,20 @@ it('links complete retrieval URLs while keeping fragments and prose literal', ()
     kind: 'page',
     pdf_url: url,
     prose: url,
+    opinions: [{ id: 1, download_url: url }],
     retrieval: {
       next_cursor: null,
-      ranges: [],
-      text_chunks: [{ path: '/pdf_url', text: url }],
+      ranges: [{ path: '/opinions', unit: 'rows', start: 0, end: 1, total: 1 }],
+      text_chunks: [
+        { path: '/pdf_url', text: url },
+        { path: '/opinions/0/download_url', text: url },
+      ],
     },
   })[0]?.text;
-  expect(text?.split(`(<${url}>)`)).toHaveLength(2);
-  expect(text?.split('example\\.org')).toHaveLength(3);
+  expect(text).toContain(`[Open PDF](<${url}>)`);
+  expect(text).toContain(`[Open URL](<${url}>)`);
+  expect(text?.split(`(<${url}>)`)).toHaveLength(3);
+  expect(text?.split('example\\.org')).toHaveLength(4);
 });
 
 it('keeps retrieval URL rendering CPU growth bounded', () => {
@@ -326,4 +332,49 @@ it('renders absolute row and catalog paths on later pages, including nested arra
   expect(content[0]?.text).toContain('/rows/10/id');
   expect(content[0]?.text).toContain('/rows/10/ids/12');
   expect(content[0]?.text).toContain('/sections/15/name');
+});
+
+it('links complete /opinions/<index>/local_path values while keeping chunks literal', () => {
+  const url = 'https://storage.courtlistener.com/pdf/2015/06/26/obergefell_v._hodges.pdf';
+  const text = formatRetrievalPage({
+    kind: 'page',
+    opinions: [
+      { id: 1, local_path: url },
+      { id: 2, local_path: null },
+    ],
+    retrieval: {
+      next_cursor: null,
+      ranges: [{ path: '/opinions', unit: 'rows', start: 2, end: 4, total: 5 }],
+      text_chunks: [{ path: '/opinions/0/local_path', text: url }],
+    },
+  })[0]?.text;
+  expect(text).toContain(`**/opinions/2/local\\_path:** [CourtListener copy](<${url}>)`);
+  expect(text).toContain('**/opinions/3/local\\_path:** null');
+  expect(text).toContain(
+    '**/opinions/0/local\\_path:** https://storage\\.courtlistener\\.com/pdf/2015/06/26/obergefell\\_v\\.\\_hodges\\.pdf',
+  );
+  expect(text?.split(`(<${url}>)`)).toHaveLength(2);
+});
+
+it('labels selected_documents filepath_local as CourtListener file for SCOTUS and RECAP file for PACER', () => {
+  const url = 'https://storage.courtlistener.com/recap/gov.uscourts.scotus.72483612/doc.pdf';
+  const scotusText = formatRetrievalPage({
+    kind: 'full',
+    entries_source: 'scotus',
+    selected_documents: [{ id: 292018, filepath_local: url }],
+  })[0]?.text;
+  const pacerText = formatRetrievalPage({
+    kind: 'full',
+    entries_source: 'pacer',
+    selected_documents: [{ id: 1001, filepath_local: url }],
+  })[0]?.text;
+  const defaultText = formatRetrievalPage({
+    kind: 'full',
+    selected_documents: [{ id: 1001, filepath_local: url }],
+  })[0]?.text;
+
+  expect(scotusText).toContain(`[CourtListener file](<${url}>)`);
+  expect(scotusText).not.toContain(`[RECAP file](<${url}>)`);
+  expect(pacerText).toContain(`[RECAP file](<${url}>)`);
+  expect(defaultText).toContain(`[RECAP file](<${url}>)`);
 });

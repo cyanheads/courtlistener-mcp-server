@@ -127,15 +127,19 @@ function invalidCursor(): never {
   );
 }
 
-function urlLabel(path: string, field: string): string | undefined {
+function urlLabel(path: string, field: string, entriesSource?: string): string | undefined {
   if (path.startsWith('/selected_documents/')) {
     if (field === 'source_url') return 'CourtListener source';
-    if (field === 'filepath_local') return 'RECAP file';
+    if (field === 'filepath_local')
+      return entriesSource === 'scotus' ? 'CourtListener file' : 'RECAP file';
   }
   if (path === '/pdf_url') return 'Open PDF';
   if (path === '/download_url') return 'Court MP3';
   if (path === '/local_path') return 'CourtListener MP3';
-  if (path.startsWith('/opinions/') && field === 'download_url') return 'Open URL';
+  if (path.startsWith('/opinions/')) {
+    if (field === 'download_url') return 'Open URL';
+    if (field === 'local_path') return 'CourtListener copy';
+  }
   return undefined;
 }
 
@@ -166,6 +170,7 @@ export function formatRetrievalPage(
   linkUrls = true,
 ): { type: 'text'; text: string }[] {
   const lines: string[] = [`**Response mode:** ${(result as { kind?: string }).kind}`];
+  const entriesSource = (result as { entries_source?: string }).entries_source;
   const retrieval = (result as { retrieval?: NonNullable<z.infer<typeof Retrieval>> }).retrieval;
   const starts = new Map<string, number>();
   for (const range of retrieval?.ranges ?? []) {
@@ -176,7 +181,7 @@ export function formatRetrievalPage(
     if (value === undefined) return;
     if (typeof value === 'string') {
       const field = path.slice(path.lastIndexOf('/') + 1);
-      const label = linkUrls ? urlLabel(path, field) : undefined;
+      const label = linkUrls ? urlLabel(path, field, entriesSource) : undefined;
       const rendered =
         field === 'html_text'
           ? fenceSource(value)

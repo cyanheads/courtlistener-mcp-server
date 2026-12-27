@@ -601,3 +601,239 @@ it.each(['search', 'citations'])(
     expect(text).not.toContain('<mark>');
   },
 );
+
+it('links complete /opinions/<index>/local_path URLs across paged variants', async () => {
+  const firstLocal = 'https://storage.courtlistener.com/pdf/2015/06/26/obergefell_v._hodges.pdf';
+  const secondLocal = 'https://storage.courtlistener.com/pdf/2015/06/26/roberts_dissent.pdf';
+  const firstDownload = 'http://www.supremecourt.gov/opinions/14pdf/14-556_3204.pdf';
+  vi.spyOn(service, 'getCourtListenerService').mockReturnValue({
+    getOpinionCluster: async () => ({
+      id: 2812209,
+      case_name: 'Obergefell v. Hodges',
+      sub_opinions: [
+        {
+          id: 2812209,
+          type: '010combined',
+          plain_text: 'Majority text. '.repeat(2500),
+          download_url: firstDownload,
+          local_path: 'pdf/2015/06/26/obergefell_v._hodges.pdf',
+        },
+        {
+          id: 2812210,
+          type: '040dissent',
+          plain_text: 'Dissent text. '.repeat(2500),
+          download_url: null,
+          local_path: 'pdf/2015/06/26/roberts_dissent.pdf',
+        },
+      ],
+    }),
+  } as unknown as service.CourtListenerService);
+
+  const renderedPages: string[] = [];
+  let cursor: string | undefined;
+  const seenLocal = new Map<number, string | null | undefined>();
+  do {
+    const wire = await runToolContract(getOpinionTool, {
+      cluster_id: 2812209,
+      text: 'plain',
+      cursor,
+    });
+    expect(wire.isError, JSON.stringify(wire)).not.toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(wire.structuredContent))).toBeLessThanOrEqual(24_000);
+    expect(Buffer.byteLength(JSON.stringify(wire.content))).toBeLessThanOrEqual(24_000);
+    const page = getOpinionTool.output.parse(wire.structuredContent);
+    for (const op of page.opinions ?? []) {
+      if (op.local_path !== undefined) seenLocal.set(op.id, op.local_path);
+    }
+    renderedPages.push(
+      wire.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n'),
+    );
+    cursor = page.retrieval?.next_cursor ?? undefined;
+  } while (cursor);
+
+  expect(seenLocal.get(2812209)).toBe(firstLocal);
+  expect(seenLocal.get(2812210)).toBe(secondLocal);
+  const allContent = renderedPages.join('\n');
+  expect(allContent).toContain(`[CourtListener copy](<${firstLocal}>)`);
+  expect(allContent).toContain(`[CourtListener copy](<${secondLocal}>)`);
+  expect(allContent).toContain(`[Open URL](<${firstDownload}>)`);
+});
+
+it('pages oversized opinion local_path URLs via retrieval.text_chunks with literal fragments', async () => {
+  const mediumRelative = `pdf/2015/06/26/${'obergefell_v._hodges_'.repeat(16)}copy.pdf`;
+  const mediumExpected = `https://storage.courtlistener.com/${mediumRelative}`;
+  expect(Buffer.byteLength(mediumExpected)).toBeGreaterThan(256);
+
+  const hugeUrl = `https://storage.courtlistener.com/pdf/${'segment_a.'.repeat(2600)}end.pdf`;
+  expect(Buffer.byteLength(hugeUrl)).toBeGreaterThan(25_000);
+
+  for (const [rawLocalPath, expectedUrl, plainText] of [
+    [mediumRelative, mediumExpected, 'Body text. '.repeat(3500)],
+    [hugeUrl, hugeUrl, 'Short body.'],
+  ] as const) {
+    vi.spyOn(service, 'getCourtListenerService').mockReturnValue({
+      getOpinionCluster: async () => ({
+        id: 2812209,
+        sub_opinions: [
+          {
+            id: 2812209,
+            type: '010combined',
+            plain_text: plainText,
+            local_path: rawLocalPath,
+          },
+        ],
+      }),
+    } as unknown as service.CourtListenerService);
+
+    const chunkTexts: string[] = [];
+    let chunkPages = 0;
+    const result = await walk(async (cursor) => {
+      const wire = await runToolContract(getOpinionTool, {
+        cluster_id: 2812209,
+        text: 'plain',
+        cursor,
+      });
+      const page = getOpinionTool.output.parse(wire.structuredContent);
+      if (page.opinions?.[0]) {
+        expect(page.opinions[0].local_path).toBeUndefined();
+      }
+      if (page.retrieval?.text_chunks.some((c) => c.path === '/opinions/0/local_path')) {
+        chunkPages++;
+        chunkTexts.push(
+          wire.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n'),
+        );
+      }
+      return wire;
+    });
+
+    expect(result.chunks.get('/opinions/0/local_path')).toBe(expectedUrl);
+    if (expectedUrl === hugeUrl) expect(chunkPages).toBeGreaterThan(1);
+    for (const rendered of chunkTexts) {
+      expect(rendered).toContain('/opinions/0/local\\_path');
+      expect(rendered).not.toContain('[CourtListener copy](');
+    }
+  }
+});
+
+it.each(['both', 'plain'] as const)(
+  'rejects pre-local_path v2 opinion cursors cleanly as stale_cursor (text=%s)',
+  async (textMode) => {
+    const plainText = 'Body text 😀. '.repeat(5000);
+    const htmlText = '<p>Body text.</p>';
+    let upstreamLocalPath: string | null = 'pdf/2015/06/26/obergefell_v._hodges.pdf';
+    vi.spyOn(service, 'getCourtListenerService').mockReturnValue({
+      getOpinionCluster: async () => ({
+        id: 2812209,
+        sub_opinions: [
+          {
+            id: 2812209,
+            type: '010combined',
+            plain_text: plainText,
+            html: htmlText,
+            download_url: null,
+            local_path: upstreamLocalPath,
+          },
+        ],
+      }),
+    } as unknown as service.CourtListenerService);
+
+    const primaryTool = textMode === 'both' ? 'opinion' : `opinion:${textMode}`;
+    const oldSelected = [
+      {
+        id: 2812209,
+        type: '010combined',
+        type_label: 'combined-opinion',
+        author_id: null,
+        per_curiam: false,
+        html_text: htmlText,
+        plain_text: plainText,
+        cites: [],
+        download_url: null,
+      },
+    ];
+    const oldProjected =
+      textMode === 'both'
+        ? oldSelected
+        : oldSelected.map(({ html_text: _html, ...variant }) => variant);
+    const preChangeV2 = retrieve({
+      tool: primaryTool,
+      cursorVersion: 2,
+      id: 2812209,
+      view: {
+        cluster_id: 2812209,
+        variants_completion: undefined,
+        case_name: '',
+        case_name_full: '',
+        court: undefined,
+        court_id: '',
+        date_filed: '',
+        docket_id: 0,
+        docket_number: '',
+        judges: '',
+        citations: [],
+        cite_count: 0,
+        precedential_status: '',
+        syllabus: '',
+        posture: '',
+        opinions: oldProjected,
+      },
+      sourceIdentity: {
+        court: '',
+        ...(textMode === 'both' ? {} : { originalVariants: oldSelected }),
+      },
+      groups: [
+        {
+          name: 'opinion_2812209',
+          value: oldProjected[0],
+          catalog: { type_label: 'combined-opinion', author_id: null, per_curiam: false },
+        },
+      ],
+      required: ['cluster_id', 'docket_id', 'cite_count', 'variants_completion'],
+      finalize: (value) => ({
+        structuredContent: getOpinionTool.output.parse(value),
+        content: formatRetrievalPage(getOpinionTool.output.parse(value), false),
+      }),
+    });
+    const staleToken = preChangeV2.retrieval!.next_cursor!;
+    expect(JSON.parse(Buffer.from(staleToken, 'base64url').toString()).v).toBe(2);
+
+    const stale = await runToolContract(
+      getOpinionTool,
+      { cluster_id: 2812209, text: textMode, cursor: staleToken },
+      { context: { tenantId: 'pre-local-path-v2' } },
+    );
+    expect(stale).toMatchObject({
+      isError: true,
+      structuredContent: {
+        error: {
+          data: {
+            reason: 'stale_cursor',
+            recovery: { hint: expect.stringContaining('Restart') },
+          },
+        },
+      },
+    });
+    expect(
+      stale.content.some((block) => block.type === 'text' && block.text.includes('stale_cursor')),
+    ).toBe(true);
+
+    // Changing only local_path upstream also invalidates a newly minted v2 cursor.
+    const fresh = await runToolContract(
+      getOpinionTool,
+      { cluster_id: 2812209, text: textMode },
+      { context: { tenantId: 'fresh-v2' } },
+    );
+    const freshCursor = getOpinionTool.output.parse(fresh.structuredContent).retrieval!
+      .next_cursor!;
+    upstreamLocalPath = 'pdf/2015/06/26/changed_copy.pdf';
+    const mutated = await runToolContract(
+      getOpinionTool,
+      { cluster_id: 2812209, text: textMode, cursor: freshCursor },
+      { context: { tenantId: 'mutated-v2' } },
+    );
+    expect(mutated).toMatchObject({
+      isError: true,
+      structuredContent: { error: { data: { reason: 'stale_cursor' } } },
+    });
+  },
+);

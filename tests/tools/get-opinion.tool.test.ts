@@ -3,6 +3,7 @@
  * @module tests/tools/get-opinion.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -152,7 +153,13 @@ describe('getOpinionTool', () => {
     const plainText = 'legacy 😀'.repeat(8000);
     mockSvc.getOpinionCluster = vi.fn().mockResolvedValue({
       ...baseCluster,
-      sub_opinions: [{ id: 1000, plain_text: plainText }],
+      sub_opinions: [
+        {
+          id: 1000,
+          plain_text: plainText,
+          local_path: 'pdf/2015/06/26/obergefell_v._hodges.pdf',
+        },
+      ],
     });
     const oldView = {
       cluster_id: 100,
@@ -207,6 +214,7 @@ describe('getOpinionTool', () => {
     const wire = await runToolContract(getOpinionTool, { cluster_id: 100, cursor });
     expect(wire.isError, JSON.stringify(wire)).not.toBe(true);
     const page = getOpinionTool.output.parse(wire.structuredContent);
+    expect(page.opinions?.[0]).not.toHaveProperty('local_path');
     expect(page.retrieval!.ranges).toContainEqual(
       expect.objectContaining({ path: '/opinions/0/plain_text', start: 0 }),
     );
@@ -980,5 +988,339 @@ describe('getOpinionTool', () => {
     expect(text).toContain('Re\\-call with sections');
     // #38 — the outline arm must label its mode too
     expect(text).toContain('**Response mode:** outline');
+  });
+
+  // #108 — /opinions/ carries local_path (CourtListener's hosted copy); expose it
+  // resolved via toStorageUrl() alongside download_url with zero extra requests.
+  describe('local_path CourtListener copy (#108)', () => {
+    const obergefellCluster = (): OpinionCluster =>
+      structuredClone({
+        id: 2812209,
+        case_name: 'Obergefell v. Hodges',
+        case_name_full:
+          'James Obergefell, et al. v. Richard Hodges, Director, Ohio Department of Health, et al.',
+        court: '',
+        date_filed: '2015-06-26',
+        docket: 'https://www.courtlistener.com/api/rest/v4/dockets/4322503/',
+        docket_id: 4322503,
+        judges: 'Kennedy',
+        citations: [{ volume: '576', reporter: 'U.S.', page: '644', type: 1 }],
+        citation_count: 5000,
+        precedential_status: 'Published',
+        syllabus: 'The Fourteenth Amendment requires a State to license a marriage.',
+        posture: '',
+        sub_opinions: [
+          {
+            id: 2812209,
+            type: '010combined',
+            author_id: null,
+            per_curiam: false,
+            html: '',
+            html_with_citations: '<p>JUSTICE KENNEDY delivered the opinion of the Court.</p>',
+            plain_text: 'JUSTICE KENNEDY delivered the opinion of the Court.',
+            opinions_cited: ['https://www.courtlistener.com/api/rest/v4/opinions/108713/'],
+            download_url: 'http://www.supremecourt.gov/opinions/14pdf/14-556_3204.pdf',
+            local_path: 'pdf/2015/06/26/obergefell_v._hodges.pdf',
+          },
+        ],
+      });
+
+    const roeMultiVariantCluster = (): OpinionCluster =>
+      structuredClone({
+        id: 108713,
+        case_name: 'Roe v. Wade',
+        case_name_full: 'Jane Roe, et al. v. Henry Wade',
+        court: '',
+        date_filed: '1973-01-22',
+        docket: 'https://www.courtlistener.com/api/rest/v4/dockets/5000/',
+        docket_id: 5000,
+        judges: 'Blackmun',
+        citations: [{ volume: '410', reporter: 'U.S.', page: '113', type: 1 }],
+        citation_count: 10000,
+        precedential_status: 'Published',
+        syllabus: '',
+        posture: '',
+        sub_opinions: [
+          {
+            id: 9425159,
+            type: '040dissent',
+            author_id: null,
+            per_curiam: false,
+            html: '',
+            html_with_citations: '<p>Rehnquist dissenting.</p>',
+            plain_text: '',
+            opinions_cited: [],
+            download_url: null,
+            local_path: null,
+          },
+          {
+            id: 9425158,
+            type: '030concurrence',
+            author_id: null,
+            per_curiam: false,
+            html: '',
+            html_with_citations: '<p>Stewart concurring.</p>',
+            plain_text: '',
+            opinions_cited: [],
+            download_url: null,
+            local_path: null,
+          },
+          {
+            id: 9425157,
+            type: '020lead',
+            author_id: null,
+            per_curiam: false,
+            html: '',
+            html_with_citations: '<p>Blackmun delivering the opinion.</p>',
+            plain_text: '',
+            opinions_cited: [],
+            download_url: null,
+            local_path: null,
+          },
+          {
+            id: 108713,
+            type: '010combined',
+            author_id: 297,
+            per_curiam: false,
+            html: '<p>Combined opinion text.</p>',
+            html_with_citations: '<p>Combined opinion text.</p>',
+            plain_text: '',
+            opinions_cited: [],
+            download_url: null,
+            local_path: null,
+          },
+        ],
+      });
+
+    it('resolves Obergefell relative local_path on both surfaces without extra upstream calls', async () => {
+      mockSvc.getOpinionCluster = vi.fn().mockResolvedValue(obergefellCluster());
+      const wire = await runToolContract(getOpinionTool, { cluster_id: 2812209 });
+      expect(wire.isError, JSON.stringify(wire)).not.toBe(true);
+
+      const expectedLocal =
+        'https://storage.courtlistener.com/pdf/2015/06/26/obergefell_v._hodges.pdf';
+      const expectedDownload = 'http://www.supremecourt.gov/opinions/14pdf/14-556_3204.pdf';
+      expect(wire.structuredContent).toMatchObject({
+        opinions: [
+          {
+            id: 2812209,
+            download_url: expectedDownload,
+            local_path: expectedLocal,
+          },
+        ],
+      });
+
+      const content = wire.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('\n');
+      expect(content).toContain(`**Download:** [Open URL](<${expectedDownload}>)`);
+      expect(content).toContain(`**CourtListener copy:** [CourtListener copy](<${expectedLocal}>)`);
+      expect(mockSvc.getOpinionCluster).toHaveBeenCalledOnce();
+      expect(mockSvc.getDocketSummary).toHaveBeenCalledOnce();
+
+      // Single-text modes preserve local_path identically.
+      for (const textMode of ['plain', 'html'] as const) {
+        const modeWire = await runToolContract(getOpinionTool, {
+          cluster_id: 2812209,
+          text: textMode,
+        });
+        expect(modeWire.structuredContent).toMatchObject({
+          opinions: [{ id: 2812209, local_path: expectedLocal }],
+        });
+        const modeContent = modeWire.content
+          .map((block) => (block.type === 'text' ? block.text : ''))
+          .join('\n');
+        expect(modeContent).toContain(
+          `**CourtListener copy:** [CourtListener copy](<${expectedLocal}>)`,
+        );
+      }
+    });
+
+    it('returns local_path: null on every Roe v. Wade variant when upstream stores no file', async () => {
+      mockSvc.getOpinionCluster = vi.fn().mockResolvedValue(roeMultiVariantCluster());
+      const wire = await runToolContract(getOpinionTool, { cluster_id: 108713 });
+      expect(wire.isError, JSON.stringify(wire)).not.toBe(true);
+
+      const parsed = getOpinionTool.output.parse(wire.structuredContent);
+      expect(parsed.opinions).toHaveLength(4);
+      for (const op of parsed.opinions ?? []) {
+        expect(op.local_path).toBeNull();
+        expect(op.download_url).toBeNull();
+      }
+      const content = wire.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('\n');
+      expect(content.match(/\*\*CourtListener copy:\*\* null/g)).toHaveLength(4);
+      expect(content).not.toContain('Opinion text not stored locally');
+    });
+
+    it.each([
+      [
+        'relative path',
+        'pdf/2015/06/26/obergefell_v._hodges.pdf',
+        'https://storage.courtlistener.com/pdf/2015/06/26/obergefell_v._hodges.pdf',
+      ],
+      [
+        'absolute https URL',
+        'https://storage.courtlistener.com/pdf/2015/06/26/obergefell_v._hodges.pdf',
+        'https://storage.courtlistener.com/pdf/2015/06/26/obergefell_v._hodges.pdf',
+      ],
+      [
+        'absolute http URL',
+        'http://storage.courtlistener.com/pdf/2015/06/26/obergefell_v._hodges.pdf',
+        'http://storage.courtlistener.com/pdf/2015/06/26/obergefell_v._hodges.pdf',
+      ],
+      ['empty string', '', null],
+      ['null', null, null],
+      ['omitted field', undefined, null],
+    ] as const)(
+      'normalizes upstream local_path (%s) on both surfaces',
+      async (_label, rawLocalPath, expected) => {
+        const variant = {
+          ...baseCluster.sub_opinions[0]!,
+          ...(rawLocalPath !== undefined ? { local_path: rawLocalPath } : {}),
+        };
+        if (rawLocalPath === undefined) delete variant.local_path;
+        mockSvc.getOpinionCluster = vi.fn().mockResolvedValue({
+          ...baseCluster,
+          sub_opinions: [variant],
+        });
+
+        const wire = await runToolContract(getOpinionTool, { cluster_id: 100 });
+        expect(wire.isError, JSON.stringify(wire)).not.toBe(true);
+        expect(wire.structuredContent).toMatchObject({
+          opinions: [{ local_path: expected }],
+        });
+        const content = wire.content
+          .map((block) => (block.type === 'text' ? block.text : ''))
+          .join('\n');
+        expect(content).toContain(
+          expected === null
+            ? '**CourtListener copy:** null'
+            : `**CourtListener copy:** [CourtListener copy](<${expected}>)`,
+        );
+      },
+    );
+
+    it.each([
+      {
+        label: 'both local_path and download_url present',
+        local_path: 'pdf/2015/06/26/case.pdf',
+        download_url: 'http://court.example/case.pdf',
+        expectedNotice:
+          '*Opinion text not stored locally. Use local_path (or download_url) to retrieve the document.*',
+      },
+      {
+        label: 'only local_path present',
+        local_path: 'pdf/2015/06/26/case.pdf',
+        download_url: null,
+        expectedNotice:
+          '*Opinion text not stored locally. Use local_path to retrieve the document.*',
+      },
+      {
+        label: 'only download_url present',
+        local_path: null,
+        download_url: 'http://court.example/case.pdf',
+        expectedNotice:
+          '*Opinion text not stored locally. Use download_url to retrieve the document.*',
+      },
+      {
+        label: 'neither link present',
+        local_path: null,
+        download_url: null,
+        expectedNotice: null,
+      },
+    ])(
+      'empty-text notice handles $label and stays suppressed in single-text modes',
+      async ({ local_path, download_url, expectedNotice }) => {
+        mockSvc.getOpinionCluster = vi.fn().mockResolvedValue({
+          ...baseCluster,
+          sub_opinions: [
+            {
+              ...baseCluster.sub_opinions[0]!,
+              html: '',
+              plain_text: '',
+              local_path,
+              download_url,
+            },
+          ],
+        });
+
+        const both = await runToolContract(getOpinionTool, { cluster_id: 100 });
+        const bothText = both.content
+          .map((block) => (block.type === 'text' ? block.text : ''))
+          .join('\n');
+        if (expectedNotice === null) {
+          expect(bothText).not.toContain('Opinion text not stored locally');
+        } else {
+          expect(bothText).toContain(expectedNotice);
+        }
+
+        for (const textMode of ['plain', 'html'] as const) {
+          const single = await runToolContract(getOpinionTool, {
+            cluster_id: 100,
+            text: textMode,
+          });
+          const singleText = single.content
+            .map((block) => (block.type === 'text' ? block.text : ''))
+            .join('\n');
+          expect(singleText).not.toContain('Opinion text not stored locally');
+        }
+      },
+    );
+
+    it('omits CourtListener copy line in full format() when local_path is undefined and prefers local_path in schema descriptions', () => {
+      const output = getOpinionTool.output.parse({
+        kind: 'full',
+        cluster_id: 100,
+        case_name: 'Legacy v. Case',
+        case_name_full: '',
+        court: 'Supreme Court',
+        court_id: 'scotus',
+        date_filed: '1973-01-22',
+        docket_id: 5000,
+        docket_number: '70-18',
+        judges: '',
+        citations: [],
+        cite_count: 0,
+        precedential_status: 'Published',
+        syllabus: '',
+        posture: '',
+        opinions: [
+          {
+            id: 1000,
+            type: '020lead',
+            type_label: 'lead-opinion',
+            author_id: null,
+            per_curiam: false,
+            html_text: '',
+            plain_text: 'Body',
+            cites: [],
+            download_url: null,
+          },
+        ],
+      });
+      const text = (getOpinionTool.format!(output)[0] as { text: string }).text;
+      expect(text).toContain('**Download:** null');
+      expect(text).not.toContain('**CourtListener copy:**');
+
+      const variantShape = getOpinionTool.output.shape.opinions.unwrap().element.shape;
+      expect(variantShape.local_path.unwrap().description).toContain('storage.courtlistener.com');
+      expect(variantShape.html_text.unwrap().description).toContain('local_path');
+      expect(variantShape.download_url.unwrap().description).toContain('local_path');
+      expect(z.toJSONSchema(getOpinionTool.output)).toMatchObject({
+        properties: {
+          opinions: {
+            items: {
+              properties: {
+                local_path: { description: expect.stringContaining('storage.courtlistener.com') },
+                html_text: { description: expect.stringContaining('local_path') },
+                download_url: { description: expect.stringContaining('local_path') },
+              },
+            },
+          },
+        },
+      });
+    });
   });
 });
